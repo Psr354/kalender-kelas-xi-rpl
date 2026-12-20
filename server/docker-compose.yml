@@ -5,7 +5,7 @@ services:
       dockerfile: server/Dockerfile
     container_name: kalender_psr354_app
     ports:
-      - "5050:5050"
+      - "127.0.0.1:5050:5050"
     volumes:
       - ./data:/data
       - ../index.html:/app/index.html:ro
@@ -16,3 +16,15 @@ services:
     environment:
       - FLASK_ENV=production
       - PSR354_DATABASE_PATH=/data/kalender.sqlite3
+
+  notification_sweeper:
+    image: curlimages/curl:8.10.1
+    container_name: kalender_psr354_sweeper
+    entrypoint: ["/bin/sh", "/sweep/notification-sweep.sh"]
+    volumes:
+      - ./notification-sweep.sh:/sweep/notification-sweep.sh:ro
+    depends_on:
+      - kalender_psr354
+    restart: unless-stopped
+    env_file:
+      - .env

@@ -171,7 +171,7 @@
               <ol id="plannerList" class="mt-4 space-y-2"></ol>
             </div>
           </article>
-          <div id="timePickerModal" class="time-picker-modal fixed inset-0 z-[60] hidden items-center justify-center bg-slate-900/50 p-4">
+          <div id="timePickerModal" class="time-picker-modal fixed inset-0 z-[60] hidden items-center justify-center bg-slate-900/50 p-4" role="dialog" aria-modal="true" aria-labelledby="timePickerTitle">
             <div class="card-soft w-full max-w-sm p-5">
               <div class="mb-4 flex items-center justify-between gap-3">
                 <div>
@@ -320,6 +320,21 @@
               TAMBAH TUGAS
             </button>
           </article>
+
+          <article id="pengingat" class="card-soft p-4 sm:p-5">
+            <div class="mb-3 flex items-center justify-between">
+              <h3 class="text-sm font-bold tracking-wide text-slate-700">PENGINGAT UMUM</h3>
+              <button
+                id="editAnnouncementsBtn"
+                class="hidden rounded-lg bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-600 hover:bg-blue-100"
+              >
+                Edit
+              </button>
+            </div>
+            <ul id="announcementList" class="space-y-2 text-sm">
+              <li class="rounded-lg bg-slate-50 p-3 text-slate-500">Belum ada pengingat.</li>
+            </ul>
+          </article>
         </aside>
       </div>
     </main>
@@ -337,12 +352,12 @@
     </footer>
 
     <!-- Modal Login -->
-    <div id="loginModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/40 p-4">
+    <div id="loginModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
       <div class="card-soft w-full max-w-sm p-5">
         <div class="mb-4 flex items-center justify-between">
           <div>
             <p class="text-xs font-semibold text-blue-600">Sinkron data pribadi</p>
-            <h4 class="text-base font-semibold">Login</h4>
+            <h4 id="loginModalTitle" class="text-base font-semibold">Login</h4>
           </div>
           <button class="closeModal rounded bg-slate-100 px-2 py-1 text-xs">Tutup</button>
         </div>
@@ -367,10 +382,10 @@
     </div>
 
     <!-- Modal Tugas Pribadi -->
-    <div id="taskModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/40 p-4">
+    <div id="taskModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true" aria-labelledby="taskModalTitle">
       <div class="card-soft w-full max-w-md p-5">
         <div class="mb-4 flex items-center justify-between">
-          <h4 class="text-base font-semibold">Kelola Tugas Pribadi</h4>
+          <h4 id="taskModalTitle" class="text-base font-semibold">Kelola Tugas Pribadi</h4>
           <button class="closeModal rounded bg-slate-100 px-2 py-1 text-xs">Tutup</button>
         </div>
         <form id="taskForm" class="space-y-3">
@@ -393,10 +408,10 @@
     </div>
 
     <!-- Modal Edit Acara -->
-    <div id="eventsModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/40 p-4">
+    <div id="eventsModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true" aria-labelledby="eventsModalTitle">
       <div class="card-soft w-full max-w-lg p-5">
         <div class="mb-4 flex items-center justify-between">
-          <h4 class="text-base font-semibold">Edit Acara Mendatang</h4>
+          <h4 id="eventsModalTitle" class="text-base font-semibold">Edit Acara Mendatang</h4>
           <button class="closeModal rounded bg-slate-100 px-2 py-1 text-xs">Tutup</button>
         </div>
         <form id="eventForm" class="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -409,10 +424,10 @@
     </div>
 
     <!-- Modal Edit Jadwal -->
-    <div id="scheduleModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/40 p-4">
+    <div id="scheduleModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true" aria-labelledby="scheduleModalTitle">
       <div class="card-soft w-full max-w-2xl p-5">
         <div class="mb-4 flex items-center justify-between">
-          <h4 class="text-base font-semibold">Edit Jadwal Pelajaran</h4>
+          <h4 id="scheduleModalTitle" class="text-base font-semibold">Edit Jadwal Pelajaran</h4>
           <button class="closeModal rounded bg-slate-100 px-2 py-1 text-xs">Tutup</button>
         </div>
 
@@ -440,10 +455,10 @@
     </div>
 
     <!-- Modal Edit Pengingat -->
-    <div id="announcementsModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/40 p-4">
+    <div id="announcementsModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true" aria-labelledby="announcementsModalTitle">
       <div class="card-soft w-full max-w-lg p-5">
         <div class="mb-4 flex items-center justify-between">
-          <h4 class="text-base font-semibold">Edit Pengingat Umum</h4>
+          <h4 id="announcementsModalTitle" class="text-base font-semibold">Edit Pengingat Umum</h4>
           <button class="closeModal rounded bg-slate-100 px-2 py-1 text-xs">Tutup</button>
         </div>
         <form id="announcementForm" class="space-y-2">

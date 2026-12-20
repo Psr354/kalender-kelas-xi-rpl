@@ -109,6 +109,13 @@ docker compose up -d --build
 
 Secara default aplikasi berjalan di port `5050`. Gunakan `nginx-kalender-psr354.conf` sebagai contoh reverse proxy Nginx.
 
+## 🔔 Pengingat Rundown & Widget Android
+
+- **Pengingat 15 menit sebelum aktivitas** dan **ringkasan rundown besok (mulai 20:00 WIB)** dikirim lewat Web Push. Aktifkan lewat tombol notifikasi setelah login; aktivitas yang sudah selesai atau lewat tidak dikirimi pengingat.
+- Isi di `server/.env`: `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, dan `NOTIFICATION_SWEEP_SECRET` (lihat `.env.example`). Buat kunci VAPID dengan `npx web-push generate-vapid-keys`.
+- `docker compose up -d --build` menjalankan juga service `notification_sweeper` yang memanggil `/api/internal/notification-sweep` tiap menit.
+- **Widget Android** ada di folder `android/` (Kotlin, buka dengan Android Studio). Aplikasinya membuka situs di WebView; widget memakai sesi login yang sama dan menampilkan aktivitas berikutnya. Update widget bersifat best-effort (WorkManager, minimal 15 menit) dan bergantung pada kebijakan baterai Android.
+
 ## 💡 Cara Penggunaan
 
 ### Pengguna
@@ -154,7 +161,6 @@ kalender-kelas-xi-rpl/
 ├── documentation.md
 ├── firestore.rules
 ├── index.html
-├── netlify.toml
 ├── nginx-kalender-psr354.conf
 └── README.md
 ```
@@ -193,7 +199,6 @@ Untuk pertanyaan, laporan bug, atau usulan fitur, silakan:
 
 - Mengunjungi profil GitHub [Psr354](https://github.com/Psr354).
 - Membuka [GitHub Issue](https://github.com/Psr354/kalender-kelas-xi-rpl/issues).
-- Mengakses aplikasi melalui [kalender-rpl.netlify.app](https://kalender-rpl.netlify.app/).
 - Menghubungi maintainer melalui email: `azzamazhimmuntazhar@gmail.com`.
 
 ---

@@ -1,15 +1,19 @@
 import base64
 import binascii
+import hmac
 import json
 import os
 import sqlite3
 import time
 import urllib.request
 import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from urllib.parse import urlsplit
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
 from flask import Flask, jsonify, request, send_from_directory, session
 from flask_cors import CORS
 
@@ -17,8 +21,13 @@ from flask_cors import CORS
 DATABASE_PATH = Path(os.environ.get("PSR354_DATABASE_PATH", "data/kalender.sqlite3"))
 DAY_IDS = {"minggu", "senin", "selasa", "rabu", "kamis", "jumat", "sabtu"}
 MAX_PUSH_SUBSCRIPTION_SIZE = 16 * 1024
+LOCAL_TZ = timezone(timedelta(hours=7))  # WIB; rundown disimpan sebagai waktu dinding lokal kelas
+REMINDER_LEAD_MINUTES = 15
+SUMMARY_HOUR = 20  # ringkasan rundown esok hari dikirim mulai pukul 20:00 WIB
 
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+
 secret_key = os.environ.get("SECRET_KEY")
 if not secret_key:
     if os.environ.get("FLASK_ENV") == "production":
@@ -26,7 +35,18 @@ if not secret_key:
     secret_key = "dev-only-change-me"
 app.secret_key = secret_key
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # 2MB max request payload
-CORS(app, supports_credentials=True)
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=60)
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+if os.environ.get("FLASK_ENV") == "production" or os.environ.get("SESSION_COOKIE_SECURE", "").lower() in ("1", "true"):
+    app.config["SESSION_COOKIE_SECURE"] = True
+
+allowed_origins_raw = os.environ.get(
+    "ALLOWED_ORIGINS",
+    "https://kalender.sekeluarga.web.id,http://localhost:5050,http://127.0.0.1:5050",
+)
+allowed_origins = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
+CORS(app, supports_credentials=True, origins=allowed_origins)
 
 frontend_env = os.environ.get("PSR354_FRONTEND_DIR")
 if frontend_env and Path(frontend_env).is_dir():
@@ -37,13 +57,18 @@ else:
     FRONTEND_DIR = Path(__file__).resolve().parent.parent
 
 
+@contextmanager
 def db():
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DATABASE_PATH, timeout=20.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 20000;")
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def now_ms():
@@ -77,6 +102,10 @@ def require_admin(handler):
 
 
 def init_db():
+    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    init_conn = sqlite3.connect(DATABASE_PATH, timeout=20.0)
+    init_conn.execute("PRAGMA journal_mode = WAL;")
+    init_conn.close()
     with db() as conn:
         conn.executescript(
             """
@@ -123,6 +152,16 @@ def init_db():
               auth TEXT NOT NULL,
               updated_at INTEGER NOT NULL,
               PRIMARY KEY(user_id, endpoint),
+              FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS notification_deliveries (
+              user_id TEXT NOT NULL,
+              plan_date TEXT NOT NULL,
+              item_id TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              sent_at INTEGER NOT NULL,
+              PRIMARY KEY(user_id, plan_date, item_id, kind),
               FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
             );
             """
@@ -196,6 +235,7 @@ def login():
     if not user or not check_password_hash(user["password_hash"], password):
         return jsonify({"error": "invalid_credentials"}), 401
     session.clear()
+    session.permanent = True  # agar login bertahan (PWA dan widget Android memakai cookie yang sama)
     session["user_id"] = user["id"]
     session["email"] = user["email"]
     session["is_admin"] = bool(user["is_admin"])
@@ -236,9 +276,16 @@ def holidays_get():
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            HOLIDAYS_CACHE["data"] = data
-            HOLIDAYS_CACHE["fetched_at"] = now_sec
-            return jsonify(data)
+            has_dates = isinstance(data, dict) and any(
+                len(k) == 10 and k[:4].isdigit() and k[4] == "-" for k in data.keys()
+            )
+            if has_dates:
+                HOLIDAYS_CACHE["data"] = data
+                HOLIDAYS_CACHE["fetched_at"] = now_sec
+                return jsonify(data)
+            if HOLIDAYS_CACHE["data"]:
+                return jsonify(HOLIDAYS_CACHE["data"])
+            return jsonify({})
     except Exception:
         if HOLIDAYS_CACHE["data"]:
             return jsonify(HOLIDAYS_CACHE["data"])
@@ -575,6 +622,148 @@ def push_subscriptions_status():
             (session["user_id"],),
         ).fetchone()
     return jsonify({"subscribed": row is not None})
+
+
+def send_push(subscription, payload):
+    """Kirim satu Web Push. Mengembalikan "sent", "gone" (langganan kedaluwarsa), atau "error"."""
+    private_key = os.environ.get("VAPID_PRIVATE_KEY")
+    if not private_key:
+        return "error"
+    try:
+        from pywebpush import WebPushException, webpush
+    except ImportError:
+        return "error"
+    try:
+        webpush(
+            subscription_info={
+                "endpoint": subscription["endpoint"],
+                "keys": {"p256dh": subscription["p256dh"], "auth": subscription["auth"]},
+            },
+            data=json.dumps(payload),
+            vapid_private_key=private_key,
+            vapid_claims={"sub": os.environ.get("VAPID_SUBJECT", "mailto:admin@example.com")},
+            ttl=600,
+        )
+        return "sent"
+    except WebPushException as err:
+        status = getattr(err.response, "status_code", None)
+        return "gone" if status in (404, 410) else "error"
+    except Exception:
+        return "error"
+
+
+def plan_start_minutes(item):
+    start = str(item.get("start", "")) if isinstance(item, dict) else ""
+    try:
+        hour, minute = start.split(":")
+        hour, minute = int(hour), int(minute)
+    except ValueError:
+        return None
+    if not (0 <= hour < 24 and 0 <= minute < 60):
+        return None
+    return hour * 60 + minute
+
+
+def due_notifications(plans, now_local):
+    """Tentukan notifikasi yang jatuh tempo untuk satu pengguna pada waktu lokal tertentu.
+
+    Mengembalikan daftar (plan_date, item_id, kind, payload).
+    """
+    due = []
+    today = now_local.strftime("%Y-%m-%d")
+    now_minutes = now_local.hour * 60 + now_local.minute
+    for item in plans.get(today, []) if isinstance(plans.get(today), list) else []:
+        start = plan_start_minutes(item)
+        item_id = str(item.get("id", "")) if isinstance(item, dict) else ""
+        if start is None or not item_id or item.get("completed"):
+            continue
+        # Hanya aktivitas yang akan mulai dalam 15 menit ke depan; aktivitas yang sudah lewat diabaikan.
+        if 0 < start - now_minutes <= REMINDER_LEAD_MINUTES:
+            activity = str(item.get("activity", "")).strip()[:120]
+            due.append((today, item_id, "reminder", {
+                "title": "Rundown",
+                "body": f"Mulai dalam 15 menit: {activity}",
+                "url": "/",
+            }))
+
+    if now_minutes >= SUMMARY_HOUR * 60:
+        tomorrow = (now_local + timedelta(days=1)).strftime("%Y-%m-%d")
+        pending = [p for p in plans.get(tomorrow, []) if isinstance(p, dict) and plan_start_minutes(p) is not None] \
+            if isinstance(plans.get(tomorrow), list) else []
+        if pending:
+            first = min(plan_start_minutes(p) for p in pending)
+            due.append((tomorrow, "summary", "summary", {
+                "title": "Rundown besok",
+                "body": f"{len(pending)} aktivitas, mulai pukul {first // 60:02d}:{first % 60:02d}.",
+                "url": "/",
+            }))
+    return due
+
+
+def run_notification_sweep(now_utc=None):
+    now_utc = now_utc or datetime.now(timezone.utc)
+    now_local = now_utc.astimezone(LOCAL_TZ)
+    stats = {"sent": 0, "skipped": 0, "failed": 0}
+    with db() as conn:
+        users = conn.execute(
+            """
+            SELECT DISTINCT s.user_id, d.daily_plans
+            FROM push_subscriptions s JOIN user_data d ON d.user_id = s.user_id
+            """
+        ).fetchall()
+    for user in users:
+        try:
+            plans = json.loads(user["daily_plans"])
+        except ValueError:
+            continue
+        if not isinstance(plans, dict):
+            continue
+        for plan_date, item_id, kind, payload in due_notifications(plans, now_local):
+            with db() as conn:
+                # Catat dulu agar sweep paralel tidak mengirim ganda.
+                claimed = conn.execute(
+                    "INSERT OR IGNORE INTO notification_deliveries (user_id, plan_date, item_id, kind, sent_at) VALUES (?, ?, ?, ?, ?)",
+                    (user["user_id"], plan_date, item_id, kind, now_ms()),
+                ).rowcount
+                subs = conn.execute(
+                    "SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?", (user["user_id"],)
+                ).fetchall() if claimed else []
+            if not claimed:
+                stats["skipped"] += 1
+                continue
+            delivered = False
+            for sub in subs:
+                result = send_push(dict(sub), payload)
+                if result == "sent":
+                    delivered = True
+                elif result == "gone":
+                    with db() as conn:
+                        conn.execute(
+                            "DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?",
+                            (user["user_id"], sub["endpoint"]),
+                        )
+            if delivered:
+                stats["sent"] += 1
+            else:
+                # Gagal ke semua perangkat: lepas klaim agar sweep berikutnya mencoba lagi.
+                with db() as conn:
+                    conn.execute(
+                        "DELETE FROM notification_deliveries WHERE user_id = ? AND plan_date = ? AND item_id = ? AND kind = ?",
+                        (user["user_id"], plan_date, item_id, kind),
+                    )
+                stats["failed"] += 1
+    return stats
+
+
+@app.post("/api/internal/notification-sweep")
+def notification_sweep():
+    expected = os.environ.get("NOTIFICATION_SWEEP_SECRET", "")
+    provided = request.headers.get("X-Sweep-Secret", "")
+    if not expected:
+        return jsonify({"error": "sweep_disabled"}), 503
+    if not hmac.compare_digest(expected, provided):
+        return jsonify({"error": "forbidden"}), 403
+    return jsonify(run_notification_sweep())
 
 
 if __name__ == "__main__":

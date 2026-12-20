@@ -324,6 +324,88 @@ assert.equal(dueReminderCopy("Presentasi proyek"), "Mulai dalam 15 menit: Presen
             {"subscribed": True},
         )
 
+    def test_due_notifications_rules(self):
+        from datetime import datetime
+        from server.app import LOCAL_TZ, due_notifications
+
+        now = datetime(2026, 12, 21, 9, 0, tzinfo=LOCAL_TZ)
+        plans = {
+            "2026-12-21": [
+                {"id": "soon", "start": "09:10", "activity": "Belajar", "completed": False},
+                {"id": "edge", "start": "09:15", "activity": "Edge", "completed": False},
+                {"id": "far", "start": "09:16", "activity": "Far", "completed": False},
+                {"id": "past", "start": "08:50", "activity": "Past", "completed": False},
+                {"id": "now", "start": "09:00", "activity": "Now", "completed": False},
+                {"id": "done", "start": "09:05", "activity": "Done", "completed": True},
+                {"id": "bad", "start": "xx", "activity": "Bad", "completed": False},
+            ]
+        }
+        ids = [item_id for _, item_id, kind, _ in due_notifications(plans, now) if kind == "reminder"]
+        self.assertEqual(sorted(ids), ["edge", "soon"])
+        reminder = next(p for _, i, _, p in due_notifications(plans, now) if i == "soon")
+        self.assertEqual(reminder["body"], "Mulai dalam 15 menit: Belajar")
+
+        # Ringkasan besok hanya setelah pukul 20:00 dan hanya jika ada aktivitas.
+        plans["2026-12-22"] = [{"id": "a", "start": "07:30"}, {"id": "b", "start": "06:45"}]
+        self.assertFalse([d for d in due_notifications(plans, now) if d[2] == "summary"])
+        evening = datetime(2026, 12, 21, 20, 5, tzinfo=LOCAL_TZ)
+        summary = [d for d in due_notifications(plans, evening) if d[2] == "summary"]
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(summary[0][3]["body"], "2 aktivitas, mulai pukul 06:45.")
+
+    def test_notification_sweep_sends_once_and_requires_secret(self):
+        from datetime import datetime
+        from server.app import LOCAL_TZ, run_notification_sweep
+
+        with patch.dict(os.environ, {"NOTIFICATION_SWEEP_SECRET": "s3cret"}):
+            self.assertEqual(self.client.post("/api/internal/notification-sweep").status_code, 403)
+            self.assertEqual(
+                self.client.post("/api/internal/notification-sweep", headers={"X-Sweep-Secret": "wrong"}).status_code,
+                403,
+            )
+        with patch.dict(os.environ, {"NOTIFICATION_SWEEP_SECRET": ""}):
+            self.assertEqual(self.client.post("/api/internal/notification-sweep").status_code, 503)
+
+        self.login_admin()
+        subscription = {
+            "endpoint": "https://push.example.com/send/sweep",
+            "keys": {
+                "p256dh": "BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+                "auth": "AAECAwQFBgcICQoLDA0ODw",
+            },
+        }
+        self.assertEqual(self.client.put("/api/push-subscriptions", json=subscription).status_code, 200)
+        self.client.put("/api/user-data", json={
+            "dailyPlans": {"2026-12-21": [
+                {"id": "sweep-1", "start": "10:10", "activity": "Latihan", "completed": False},
+                {"id": "sweep-2", "start": "10:12", "activity": "Selesai", "completed": True},
+            ]},
+            "dataVersion": 1,
+        })
+
+        now_utc = datetime(2026, 12, 21, 10, 0, tzinfo=LOCAL_TZ)
+        with patch("server.app.send_push", return_value="sent") as sender:
+            first = run_notification_sweep(now_utc)
+            second = run_notification_sweep(now_utc)
+        self.assertEqual(first["sent"], 1)
+        self.assertEqual(sender.call_count, 1)
+        self.assertEqual(sender.call_args[0][1]["body"], "Mulai dalam 15 menit: Latihan")
+        self.assertEqual(second["sent"], 0)
+
+        # Kegagalan sementara tidak mengunci notifikasi: sweep berikutnya mencoba lagi.
+        later = datetime(2026, 12, 21, 10, 1, tzinfo=LOCAL_TZ)
+        with patch("server.app.send_push", return_value="error"):
+            self.assertEqual(run_notification_sweep(datetime(2026, 12, 22, 9, 0, tzinfo=LOCAL_TZ))["sent"], 0)
+
+        # Langganan kedaluwarsa dihapus.
+        self.client.put("/api/user-data", json={
+            "dailyPlans": {"2026-12-21": [{"id": "sweep-3", "start": "10:10", "activity": "Baru"}]},
+            "dataVersion": 2,
+        })
+        with patch("server.app.send_push", return_value="gone"):
+            run_notification_sweep(later)
+        self.assertEqual(self.client.get("/api/push-subscriptions/status").get_json(), {"subscribed": False})
+
     def test_logout(self):
         self.login_admin()
         res = self.client.post("/api/logout")
