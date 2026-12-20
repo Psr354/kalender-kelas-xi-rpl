@@ -676,7 +676,7 @@ def due_notifications(plans, now_local):
     for item in plans.get(today, []) if isinstance(plans.get(today), list) else []:
         start = plan_start_minutes(item)
         item_id = str(item.get("id", "")) if isinstance(item, dict) else ""
-        if start is None or not item_id or item.get("completed"):
+        if start is None or not item_id or item.get("completed") or item.get("remind") is False:
             continue
         # Hanya aktivitas yang akan mulai dalam 15 menit ke depan; aktivitas yang sudah lewat diabaikan.
         if 0 < start - now_minutes <= REMINDER_LEAD_MINUTES:

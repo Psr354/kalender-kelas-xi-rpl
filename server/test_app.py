@@ -338,6 +338,7 @@ assert.equal(dueReminderCopy("Presentasi proyek"), "Mulai dalam 15 menit: Presen
                 {"id": "now", "start": "09:00", "activity": "Now", "completed": False},
                 {"id": "done", "start": "09:05", "activity": "Done", "completed": True},
                 {"id": "bad", "start": "xx", "activity": "Bad", "completed": False},
+                {"id": "quiet", "start": "09:12", "activity": "Quiet", "completed": False, "remind": False},
             ]
         }
         ids = [item_id for _, item_id, kind, _ in due_notifications(plans, now) if kind == "reminder"]
