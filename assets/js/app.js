@@ -144,6 +144,7 @@ const dailyNoteDateInput = document.getElementById("dailyNoteDate");
 const dailyNoteList = document.getElementById("dailyNoteList");
 const userAccountForm = document.getElementById("userAccountForm");
 const userLogoutBtn = document.getElementById("userLogoutBtn");
+const userLogoutAllBtn = document.getElementById("userLogoutAllBtn");
 const userAccountMsg = document.getElementById("userAccountMsg");
 const syncStatus = document.getElementById("syncStatus");
 const notificationSettings = document.getElementById("notificationSettings");
@@ -1353,6 +1354,7 @@ async function applySession(user) {
   updateAdminUI();
   userAccountForm.classList.toggle("hidden", !!user);
   userLogoutBtn.classList.toggle("hidden", !user);
+  userLogoutAllBtn.classList.toggle("hidden", !user);
   void refreshNotificationSettings();
 
   if (user) {
@@ -1819,6 +1821,16 @@ userLogoutBtn.addEventListener("click", async () => {
     await applySession(null);
   } catch (err) {
     console.error("Logout gagal:", err);
+  }
+});
+
+userLogoutAllBtn.addEventListener("click", async () => {
+  if (!window.confirm("Keluar dari semua perangkat (HP, laptop, dll.)? Pengingat di perangkat lain juga dimatikan sampai login lagi.")) return;
+  try {
+    await apiRequest("/api/logout-all", { method: "POST" });
+    await applySession(null);
+  } catch (err) {
+    console.error("Logout semua perangkat gagal:", err);
   }
 });
 

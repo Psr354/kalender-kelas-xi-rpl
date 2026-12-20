@@ -550,6 +550,70 @@ assert.equal(dueReminderCopy("Presentasi proyek"), "Mulai dalam 15 menit: Presen
         secure = self.client.get("/api/health", headers={"X-Forwarded-Proto": "https"})
         self.assertIn("max-age=31536000", secure.headers["Strict-Transport-Security"])
 
+    def test_sessions_are_revocable(self):
+        creds = {"email": "admin@example.com", "password": "admin-password-123"}
+        phone, laptop = self.app.test_client(), self.app.test_client()
+        phone.post("/api/login", json=creds)
+        laptop.post("/api/login", json=creds)
+
+        # Salinan cookie laptop (misalnya dicuri) berhenti berlaku setelah logout di laptop.
+        stolen = self.app.test_client()
+        stolen.set_cookie("session", laptop.get_cookie("session").value)
+        self.assertIsNotNone(stolen.get("/api/me").get_json()["user"])
+        laptop.post("/api/logout")
+        self.assertIsNone(stolen.get("/api/me").get_json()["user"])
+        self.assertEqual(stolen.get("/api/user-data").status_code, 401)
+        # Perangkat lain tidak ikut keluar.
+        self.assertIsNotNone(phone.get("/api/me").get_json()["user"])
+
+        # Logout semua perangkat mencabut semua sesi.
+        tablet = self.app.test_client()
+        tablet.post("/api/login", json=creds)
+        phone.put("/api/push-subscriptions", json={
+            "endpoint": "https://fcm.googleapis.com/fcm/send/logoutall",
+            "keys": {
+                "p256dh": "BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+                "auth": "AAECAwQFBgcICQoLDA0ODw",
+            },
+        })
+        self.assertEqual(phone.post("/api/logout-all").status_code, 200)
+        import server.app as backend
+        with backend.db() as conn:
+            left = conn.execute("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint LIKE '%logoutall'").fetchone()[0]
+        self.assertEqual(left, 0)
+        self.assertIsNone(tablet.get("/api/me").get_json()["user"])
+        self.assertEqual(self.client.post("/api/logout-all").status_code, 401)
+
+    def test_cookie_without_server_session_is_rejected(self):
+        forged = self.app.test_client()
+        with forged.session_transaction() as sess:
+            sess["user_id"] = "00000000-0000-0000-0000-000000000000"
+            sess["is_admin"] = True
+        self.assertIsNone(forged.get("/api/me").get_json()["user"])
+        self.assertEqual(forged.post("/api/events", json={"date": "2027-01-01", "title": "x"}).status_code, 403)
+
+    def test_admin_rights_follow_database_and_password_change_revokes_sessions(self):
+        import server.app as backend
+        admin = self.app.test_client()
+        admin.post("/api/login", json={"email": "admin@example.com", "password": "admin-password-123"})
+        self.assertEqual(admin.post("/api/events", json={"date": "2027-01-01", "title": "ok"}).status_code, 201)
+        with backend.db() as conn:
+            conn.execute("UPDATE users SET is_admin = 0 WHERE email = 'admin@example.com'")
+        try:
+            self.assertEqual(admin.post("/api/events", json={"date": "2027-01-01", "title": "x"}).status_code, 403)
+        finally:
+            with backend.db() as conn:
+                conn.execute("UPDATE users SET is_admin = 1 WHERE email = 'admin@example.com'")
+
+        # Admin mengimpor ulang pengguna dengan password baru: sesi lama pengguna itu dicabut.
+        admin.post("/api/admin/import-users", json={"users": [{"id": "u-rev", "email": "rev@example.com", "password": "lama-12345"}]})
+        user = self.app.test_client()
+        self.assertEqual(user.post("/api/login", json={"email": "rev@example.com", "password": "lama-12345"}).status_code, 200)
+        self.assertIsNotNone(user.get("/api/me").get_json()["user"])
+        admin.post("/api/admin/import-users", json={"users": [{"id": "u-rev", "email": "rev@example.com", "password": "baru-67890"}]})
+        self.assertIsNone(user.get("/api/me").get_json()["user"])
+        self.assertIsNotNone(admin.get("/api/me").get_json()["user"])  # sesi admin sendiri aman
+
     def test_logout(self):
         self.login_admin()
         res = self.client.post("/api/logout")

@@ -3,6 +3,7 @@ import binascii
 import hmac
 import json
 import os
+import secrets
 import sqlite3
 import time
 import urllib.request
@@ -14,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
-from flask import Flask, jsonify, request, send_from_directory, session
+from flask import Flask, g, jsonify, request, send_from_directory, session
 from flask_cors import CORS
 
 
@@ -32,6 +33,8 @@ PUSH_HOST_SUFFIXES = (
     ".push.apple.com",
 )
 PUSH_SEND_TIMEOUT = 10
+SESSION_IDLE_MS = 365 * 24 * 3600 * 1000  # sesi tak dipakai setahun dianggap berakhir
+SESSION_TOUCH_MS = 24 * 3600 * 1000  # perbarui last_seen paling sering sehari sekali
 LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_MAX_PER_IP = 8
 LOGIN_MAX_PER_EMAIL = 10
@@ -170,6 +173,15 @@ def init_db():
               FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS user_sessions (
+              sid TEXT PRIMARY KEY,
+              user_id TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              last_seen INTEGER NOT NULL,
+              FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+
             CREATE TABLE IF NOT EXISTS login_failures (
               ts INTEGER NOT NULL,
               ip TEXT NOT NULL,
@@ -291,16 +303,74 @@ def login():
             conn.execute("INSERT INTO login_failures (ts, ip, email) VALUES (?, ?, ?)", (now_ms(), ip, email))
             return jsonify({"error": "invalid_credentials"}), 401
         conn.execute("DELETE FROM login_failures WHERE ip = ? OR email = ?", (ip, email))
+        sid = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO user_sessions (sid, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)",
+            (sid, user["id"], now_ms(), now_ms()),
+        )
+        # Bersihkan sesi kedaluwarsa milik pengguna ini.
+        conn.execute("DELETE FROM user_sessions WHERE user_id = ? AND last_seen < ?", (user["id"], now_ms() - SESSION_IDLE_MS))
     session.clear()
     session.permanent = True  # agar login bertahan (PWA dan widget Android memakai cookie yang sama)
+    session["sid"] = sid
     session["user_id"] = user["id"]
     session["email"] = user["email"]
     session["is_admin"] = bool(user["is_admin"])
     return jsonify({"id": user["id"], "email": user["email"], "isAdmin": bool(user["is_admin"])})
 
 
+@app.before_request
+def validate_session():
+    """Cookie hanya berlaku selama sesinya masih tercatat di server (bisa dicabut)."""
+    if not session.get("user_id") or not request.path.startswith("/api/"):
+        return None
+    sid = session.get("sid")
+    with db() as conn:
+        row = conn.execute(
+            """
+            SELECT s.last_seen, u.id, u.email, u.is_admin
+            FROM user_sessions s JOIN users u ON u.id = s.user_id
+            WHERE s.sid = ? AND s.user_id = ?
+            """,
+            (sid, session["user_id"]),
+        ).fetchone() if sid else None
+        if row is None or row["last_seen"] < now_ms() - SESSION_IDLE_MS:
+            if sid:
+                conn.execute("DELETE FROM user_sessions WHERE sid = ?", (sid,))
+            session.clear()
+            return None
+        if now_ms() - row["last_seen"] > SESSION_TOUCH_MS:
+            conn.execute("UPDATE user_sessions SET last_seen = ? WHERE sid = ?", (now_ms(), sid))
+    # Hak admin selalu mengikuti database, bukan isi cookie.
+    session["email"] = row["email"]
+    session["is_admin"] = bool(row["is_admin"])
+    return None
+
+
+def revoke_sessions(conn, user_id, except_sid=None):
+    if except_sid:
+        conn.execute("DELETE FROM user_sessions WHERE user_id = ? AND sid != ?", (user_id, except_sid))
+    else:
+        conn.execute("DELETE FROM user_sessions WHERE user_id = ?", (user_id,))
+
+
 @app.post("/api/logout")
 def logout():
+    sid = session.get("sid")
+    if sid:
+        with db() as conn:
+            conn.execute("DELETE FROM user_sessions WHERE sid = ?", (sid,))
+    session.clear()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/logout-all")
+@require_login
+def logout_all():
+    with db() as conn:
+        revoke_sessions(conn, session["user_id"])
+        # Perangkat yang dikeluarkan juga tidak boleh menerima push lagi.
+        conn.execute("DELETE FROM push_subscriptions WHERE user_id = ?", (session["user_id"],))
     session.clear()
     return jsonify({"ok": True})
 
@@ -471,6 +541,8 @@ def admin_import_users():
                     (email, generate_password_hash(password), is_admin_user, existing["id"]),
                 )
                 user_id = existing["id"]
+                own = session.get("sid") if user_id == session.get("user_id") else None
+                revoke_sessions(conn, user_id, except_sid=own)
             else:
                 conn.execute(
                     "INSERT INTO users (id, email, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?)",
