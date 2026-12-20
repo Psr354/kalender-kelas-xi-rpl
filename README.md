@@ -109,12 +109,11 @@ docker compose up -d --build
 
 Secara default aplikasi berjalan di port `5050`. Gunakan `nginx-kalender-psr354.conf` sebagai contoh reverse proxy Nginx.
 
-## 🔔 Pengingat Rundown & Widget Android
+## 🔔 Pengingat Rundown
 
 - **Pengingat 15 menit sebelum aktivitas** dan **ringkasan rundown besok (mulai 20:00 WIB)** dikirim lewat Web Push. Aktifkan lewat tombol notifikasi setelah login; aktivitas yang sudah selesai atau lewat tidak dikirimi pengingat.
 - Isi di `server/.env`: `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, dan `NOTIFICATION_SWEEP_SECRET` (lihat `.env.example`). Buat kunci VAPID dengan `npx web-push generate-vapid-keys`.
 - `docker compose up -d --build` menjalankan juga service `notification_sweeper` yang memanggil `/api/internal/notification-sweep` tiap menit.
-- **Widget Android** ada di folder `android/` (Kotlin, buka dengan Android Studio). Aplikasinya membuka situs di WebView; widget memakai sesi login yang sama dan menampilkan aktivitas berikutnya. Update widget bersifat best-effort (WorkManager, minimal 15 menit) dan bergantung pada kebijakan baterai Android.
 
 ## 💡 Cara Penggunaan
 
