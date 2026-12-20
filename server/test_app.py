@@ -224,7 +224,7 @@ assert.equal(dueReminderCopy("Presentasi proyek"), "Mulai dalam 15 menit: Presen
 
     def test_push_subscription_auth_and_upsert(self):
         subscription = {
-            "endpoint": "https://push.example.com/send/abc123",
+            "endpoint": "https://fcm.googleapis.com/send/abc123",
             "keys": {
                 "p256dh": "B" + "A" * 86,
                 "auth": "A" * 22,
@@ -277,12 +277,12 @@ assert.equal(dueReminderCopy("Presentasi proyek"), "Mulai dalam 15 menit: Presen
     def test_push_subscription_validation_and_user_isolation(self):
         self.login_admin()
         valid = {
-            "endpoint": "https://push.example.com/send/abc123",
+            "endpoint": "https://fcm.googleapis.com/send/abc123",
             "keys": {"p256dh": "B" + "A" * 86, "auth": "A" * 22},
         }
         for payload in (
             {},
-            {**valid, "endpoint": "http://push.example.com/send/abc123"},
+            {**valid, "endpoint": "http://fcm.googleapis.com/send/abc123"},
             {**valid, "keys": {"p256dh": "bad", "auth": "A" * 22}},
             {**valid, "keys": {"p256dh": "B" + "A" * 86, "auth": "bad"}},
         ):
@@ -398,7 +398,7 @@ assert.equal(dueReminderCopy("Presentasi proyek"), "Mulai dalam 15 menit: Presen
 
         self.login_admin()
         subscription = {
-            "endpoint": "https://push.example.com/send/sweep",
+            "endpoint": "https://fcm.googleapis.com/send/sweep",
             "keys": {
                 "p256dh": "BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
                 "auth": "AAECAwQFBgcICQoLDA0ODw",
@@ -470,6 +470,85 @@ assert.equal(dueReminderCopy("Presentasi proyek"), "Mulai dalam 15 menit: Presen
                 with backend.db() as c:
                     row = c.execute("SELECT weekly_template FROM user_data WHERE user_id = 'u'").fetchone()
             self.assertEqual(row["weekly_template"], "{}")
+
+    def test_push_endpoint_allowlist_blocks_internal_targets(self):
+        import server.app as backend
+
+        def clear_subscriptions():
+            with backend.db() as conn:
+                conn.execute("DELETE FROM push_subscriptions")
+
+        self.addCleanup(clear_subscriptions)
+        self.login_admin()
+        keys = {
+            "p256dh": "BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+            "auth": "AAECAwQFBgcICQoLDA0ODw",
+        }
+        blocked = [
+            "https://127.0.0.1:8443/x", "https://10.172.210.53:9200/_cat", "https://localhost/x",
+            "https://169.254.169.254/latest/meta-data", "https://evil.example.com/x",
+            "https://fcm.googleapis.com.evil.example.com/x", "https://notfcm.googleapis.com/x",
+            "https://push.services.mozilla.com.evil.io/x",
+        ]
+        for endpoint in blocked:
+            res = self.client.put("/api/push-subscriptions", json={"endpoint": endpoint, "keys": keys})
+            self.assertEqual(res.status_code, 400, endpoint)
+        allowed = [
+            "https://fcm.googleapis.com/fcm/send/abc",
+            "https://updates.push.services.mozilla.com/wpush/v2/abc",
+            "https://wns2-par02p.notify.windows.com/w/?token=abc",
+            "https://web.push.apple.com/abc",
+        ]
+        for endpoint in allowed:
+            res = self.client.put("/api/push-subscriptions", json={"endpoint": endpoint, "keys": keys})
+            self.assertEqual(res.status_code, 200, endpoint)
+
+    def test_send_push_drops_disallowed_legacy_endpoint(self):
+        from server.app import send_push
+        with patch.dict(os.environ, {"VAPID_PRIVATE_KEY": "x"}):
+            result = send_push({"endpoint": "https://127.0.0.1:9200/x", "p256dh": "a", "auth": "b"}, {})
+        self.assertEqual(result, "gone")
+
+    def test_login_is_throttled_per_ip_and_per_email(self):
+        import server.app as backend
+        def wipe():
+            with backend.db() as conn:
+                conn.execute("DELETE FROM login_failures")
+        wipe()
+        try:
+            # Per email: 10 gagal dari IP berbeda-beda, lalu password benar pun ditolak.
+            for i in range(backend.LOGIN_MAX_PER_EMAIL):
+                res = self.client.post("/api/login", json={"email": "korban@example.com", "password": "salah"},
+                                       environ_overrides={"REMOTE_ADDR": f"203.0.113.{i + 1}"})
+                self.assertEqual(res.status_code, 401)
+            res = self.client.post("/api/login", json={"email": "korban@example.com", "password": "salah"},
+                                   environ_overrides={"REMOTE_ADDR": "203.0.113.200"})
+            self.assertEqual(res.status_code, 429)
+            self.assertIn("Retry-After", res.headers)
+
+            # Per IP: banyak email berbeda dari satu IP; akun admin dari IP itu ikut dikunci.
+            wipe()
+            for i in range(backend.LOGIN_MAX_PER_IP):
+                self.client.post("/api/login", json={"email": f"x{i}@example.com", "password": "salah"},
+                                 environ_overrides={"REMOTE_ADDR": "198.51.100.7"})
+            res = self.client.post("/api/login", json={"email": "admin@example.com", "password": "admin-password-123"},
+                                   environ_overrides={"REMOTE_ADDR": "198.51.100.7"})
+            self.assertEqual(res.status_code, 429)
+            # IP lain tidak terpengaruh, dan login sukses menghapus catatan gagalnya.
+            res = self.client.post("/api/login", json={"email": "admin@example.com", "password": "admin-password-123"},
+                                   environ_overrides={"REMOTE_ADDR": "198.51.100.8"})
+            self.assertEqual(res.status_code, 200)
+        finally:
+            wipe()
+
+    def test_security_headers_present(self):
+        res = self.client.get("/api/health")
+        self.assertEqual(res.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(res.headers["X-Frame-Options"], "SAMEORIGIN")
+        self.assertIn("frame-ancestors 'self'", res.headers["Content-Security-Policy"])
+        self.assertNotIn("Strict-Transport-Security", res.headers)  # http biasa
+        secure = self.client.get("/api/health", headers={"X-Forwarded-Proto": "https"})
+        self.assertIn("max-age=31536000", secure.headers["Strict-Transport-Security"])
 
     def test_logout(self):
         self.login_admin()

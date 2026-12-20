@@ -23,6 +23,20 @@ DAY_IDS = {"minggu", "senin", "selasa", "rabu", "kamis", "jumat", "sabtu"}
 MAX_PUSH_SUBSCRIPTION_SIZE = 16 * 1024
 LOCAL_TZ = timezone(timedelta(hours=7))  # WIB; rundown disimpan sebagai waktu dinding lokal kelas
 REMINDER_LEAD_MINUTES = 15
+# Hanya layanan push resmi browser yang boleh menjadi tujuan push (mencegah SSRF ke jaringan internal).
+PUSH_HOST_SUFFIXES = (
+    "fcm.googleapis.com",
+    "android.googleapis.com",
+    ".push.services.mozilla.com",
+    ".notify.windows.com",
+    ".push.apple.com",
+)
+PUSH_SEND_TIMEOUT = 10
+LOGIN_WINDOW_SECONDS = 15 * 60
+LOGIN_MAX_PER_IP = 8
+LOGIN_MAX_PER_EMAIL = 10
+# Hash palsu agar waktu respons sama untuk email yang ada dan tidak ada.
+DUMMY_PASSWORD_HASH = generate_password_hash("tidak-pernah-dipakai")
 NEXT_FROM_HOUR = 5  # notifikasi "berikutnya" baru muncul mulai pukul 05:00 WIB
 SUMMARY_HOUR = 20 # ringkasan rundown esok hari dikirim mulai pukul 20:00 WIB
 
@@ -156,6 +170,13 @@ def init_db():
               FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS login_failures (
+              ts INTEGER NOT NULL,
+              ip TEXT NOT NULL,
+              email TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_login_failures_ts ON login_failures(ts);
+
             CREATE TABLE IF NOT EXISTS notification_deliveries (
               user_id TEXT NOT NULL,
               plan_date TEXT NOT NULL,
@@ -183,6 +204,22 @@ def init_db():
 
 # Inisialisasi skema database saat modul dimuat agar otomatis aktif di bawah Gunicorn
 init_db()
+
+
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    # CSP dibatasi pada hal yang tidak mengganggu CDN Tailwind/Lucide; script-src menyusul setelah aset dihosting sendiri.
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
+    )
+    if request.is_secure:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 
 @app.get("/api/health")
@@ -229,15 +266,31 @@ def frontend_js(filename):
     return send_from_directory(FRONTEND_DIR / "assets" / "js", filename)
 
 
+def login_throttled(conn, ip, email):
+    since = now_ms() - LOGIN_WINDOW_SECONDS * 1000
+    conn.execute("DELETE FROM login_failures WHERE ts < ?", (since,))
+    by_ip = conn.execute("SELECT COUNT(*) FROM login_failures WHERE ip = ?", (ip,)).fetchone()[0]
+    by_email = conn.execute("SELECT COUNT(*) FROM login_failures WHERE email = ?", (email,)).fetchone()[0]
+    return by_ip >= LOGIN_MAX_PER_IP or by_email >= LOGIN_MAX_PER_EMAIL
+
+
 @app.post("/api/login")
 def login():
     payload = request.get_json(silent=True) or {}
-    email = str(payload.get("email", "")).strip().lower()
-    password = str(payload.get("password", ""))
+    email = str(payload.get("email", "")).strip().lower()[:254]
+    password = str(payload.get("password", ""))[:1024]
+    ip = request.remote_addr or "?"
     with db() as conn:
+        if login_throttled(conn, ip, email):
+            response = jsonify({"error": "too_many_attempts"})
+            response.headers["Retry-After"] = str(LOGIN_WINDOW_SECONDS)
+            return response, 429
         user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-    if not user or not check_password_hash(user["password_hash"], password):
-        return jsonify({"error": "invalid_credentials"}), 401
+        valid = check_password_hash(user["password_hash"] if user else DUMMY_PASSWORD_HASH, password)
+        if not user or not valid:
+            conn.execute("INSERT INTO login_failures (ts, ip, email) VALUES (?, ?, ?)", (now_ms(), ip, email))
+            return jsonify({"error": "invalid_credentials"}), 401
+        conn.execute("DELETE FROM login_failures WHERE ip = ? OR email = ?", (ip, email))
     session.clear()
     session.permanent = True  # agar login bertahan (PWA dan widget Android memakai cookie yang sama)
     session["user_id"] = user["id"]
@@ -537,6 +590,14 @@ def push_payload():
     return payload, None
 
 
+def push_host_allowed(hostname):
+    host = (hostname or "").lower().rstrip(".")
+    return bool(host) and any(
+        host == suffix or (suffix.startswith(".") and host.endswith(suffix))
+        for suffix in PUSH_HOST_SUFFIXES
+    )
+
+
 def valid_push_endpoint(endpoint):
     if (
         not isinstance(endpoint, str)
@@ -550,7 +611,7 @@ def valid_push_endpoint(endpoint):
         port = parsed.port
         return (
             parsed.scheme == "https"
-            and bool(parsed.hostname)
+            and push_host_allowed(parsed.hostname)
             and parsed.username is None
             and parsed.password is None
             and not parsed.fragment
@@ -644,6 +705,8 @@ def send_push(subscription, payload):
     private_key = os.environ.get("VAPID_PRIVATE_KEY")
     if not private_key:
         return "error"
+    if not valid_push_endpoint(subscription.get("endpoint")):
+        return "gone"  # langganan lama dengan tujuan tidak sah: buang, jangan dikirimi
     try:
         from pywebpush import WebPushException, webpush
     except ImportError:
@@ -658,6 +721,7 @@ def send_push(subscription, payload):
             vapid_private_key=private_key,
             vapid_claims={"sub": os.environ.get("VAPID_SUBJECT", "mailto:admin@example.com")},
             ttl=600,
+            timeout=PUSH_SEND_TIMEOUT,
         )
         return "sent"
     except WebPushException as err:
