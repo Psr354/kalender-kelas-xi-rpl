@@ -20,9 +20,17 @@ services:
   notification_sweeper:
     image: curlimages/curl:8.10.1
     container_name: kalender_psr354_sweeper
-    entrypoint: ["/bin/sh", "/sweep/notification-sweep.sh"]
-    volumes:
-      - ./notification-sweep.sh:/sweep/notification-sweep.sh:ro
+    # Sweep tiap menit, di luar worker Gunicorn. Perintah ditulis langsung agar tidak bergantung izin file di host.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        : "$${NOTIFICATION_SWEEP_SECRET:?NOTIFICATION_SWEEP_SECRET wajib diisi}"
+        while true; do
+          curl -fsS -m 30 -X POST -H "X-Sweep-Secret: $${NOTIFICATION_SWEEP_SECRET}" http://kalender_psr354:5050/api/internal/notification-sweep || echo "sweep gagal"
+          echo
+          sleep 60
+        done
     depends_on:
       - kalender_psr354
     restart: unless-stopped

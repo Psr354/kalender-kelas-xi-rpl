@@ -155,7 +155,6 @@ kalender-kelas-xi-rpl/
 │   ├── test_app.py
 │   ├── docker-compose.yml
 │   ├── Dockerfile
-│   ├── notification-sweep.sh
 │   ├── requirements.txt
 │   └── .env.example
 ├── index.html
