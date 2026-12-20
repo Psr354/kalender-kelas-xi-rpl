@@ -1,7 +1,10 @@
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from werkzeug.security import generate_password_hash
 
 
@@ -41,6 +44,7 @@ class TestKalenderBackend(unittest.TestCase):
             self.assertEqual(frontend.status_code, 200)
             self.assertIn(b'href="/manifest.webmanifest"', frontend.data)
             self.assertIn(b'navigator.serviceWorker.register("/assets/js/service-worker.js"', frontend.data)
+            self.assertIn(b'id="notificationToggle"', frontend.data)
 
         with self.client.get("/manifest.webmanifest") as manifest:
             self.assertEqual(manifest.status_code, 200)
@@ -55,10 +59,50 @@ class TestKalenderBackend(unittest.TestCase):
             self.assertIn('addEventListener("push"', script)
             self.assertIn('addEventListener("notificationclick"', script)
 
+        with self.client.get("/assets/js/notification-helpers.mjs") as helpers:
+            self.assertEqual(helpers.status_code, 200)
+            self.assertIn(helpers.mimetype, ("text/javascript", "application/javascript"))
+
         for icon_path in ("/assets/icons/icon-192.png", "/assets/icons/icon-512.png"):
             with self.client.get(icon_path) as icon:
                 self.assertEqual(icon.status_code, 200)
                 self.assertEqual(icon.mimetype, "image/png")
+
+    def test_push_config_uses_runtime_public_key_only(self):
+        with patch.dict(os.environ, {"VAPID_PUBLIC_KEY": "runtime-public-key"}):
+            response = self.client.get("/api/push-config")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"publicKey": "runtime-public-key"})
+        self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+
+        with patch.dict(os.environ, {"VAPID_PUBLIC_KEY": ""}):
+            response = self.client.get("/api/push-config")
+        self.assertEqual(response.get_json(), {"publicKey": None})
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for frontend helper tests")
+    def test_notification_helpers(self):
+        helper_path = (Path(__file__).resolve().parent.parent / "assets/js/notification-helpers.mjs").as_uri()
+        script = """
+import assert from "node:assert/strict";
+const { notificationStatus, dueReminderCopy } = await import(process.argv[1]);
+const unsupported = notificationStatus({ supported: false, permission: "unsupported", available: false, subscribed: false });
+const denied = notificationStatus({ supported: true, permission: "denied", available: true, subscribed: false });
+const granted = notificationStatus({ supported: true, permission: "granted", available: true, subscribed: false });
+const unavailable = notificationStatus({ supported: true, permission: "default", available: false, subscribed: false });
+assert.equal(new Set([unsupported, denied, granted, unavailable]).size, 4);
+assert.match(unsupported, /tidak didukung/i);
+assert.match(denied, /ditolak/i);
+assert.match(granted, /Izin notifikasi sudah diberikan/i);
+assert.match(unavailable, /tidak tersedia/i);
+assert.equal(dueReminderCopy("Presentasi proyek"), "Mulai dalam 15 menit: Presentasi proyek");
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script, helper_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_cors_restriction(self):
         # Origin yang tidak diizinkan tidak boleh menerima header Access-Control-Allow-Origin

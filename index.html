@@ -352,6 +352,15 @@
           <button id="userLoginBtn" class="w-full rounded-lg bg-[color:var(--brand-blue)] px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700" type="submit">Login</button>
         </form>
         <button id="userLogoutBtn" class="hidden w-full rounded-lg bg-slate-100 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-200" type="button">Logout</button>
+        <section id="notificationSettings" class="hidden mt-4 border-t border-slate-200 pt-4">
+          <h5 class="text-sm font-semibold text-slate-800">Pengingat rundown</h5>
+          <p class="mt-1 text-xs text-slate-500">Terima pengingat 15 menit sebelum aktivitas. Izin hanya diminta setelah pengingat diaktifkan.</p>
+          <label class="mt-3 flex items-center gap-2 text-sm font-medium text-slate-700">
+            <input id="notificationToggle" type="checkbox" class="notification-toggle" aria-describedby="notificationStatus" disabled />
+            Aktifkan pengingat
+          </label>
+          <p id="notificationStatus" class="mt-2 text-xs text-slate-500" role="status" aria-live="polite">Pengingat rundown belum aktif.</p>
+        </section>
         <p id="userAccountMsg" class="mt-3 text-xs text-slate-500">Login dengan akun yang sudah dibuat di server.</p>
         <p id="syncStatus" class="mt-2 text-xs font-medium text-slate-500" role="status" aria-live="polite"></p>
       </div>

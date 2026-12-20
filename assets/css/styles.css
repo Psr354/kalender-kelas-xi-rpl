@@ -27,6 +27,12 @@
         accent-color: #16a34a;
       }
 
+      .notification-toggle {
+        accent-color: var(--brand-blue);
+        height: 1rem;
+        width: 1rem;
+      }
+
       .holiday-badge {
         display: -webkit-box;
         overflow: hidden;

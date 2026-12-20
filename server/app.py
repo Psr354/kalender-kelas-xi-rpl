@@ -147,6 +147,13 @@ def health():
     return jsonify({"ok": True})
 
 
+@app.get("/api/push-config")
+def push_config():
+    response = jsonify({"publicKey": os.environ.get("VAPID_PUBLIC_KEY") or None})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.get("/")
 def frontend_index():
     return send_from_directory(FRONTEND_DIR, "index.html")

@@ -1,3 +1,5 @@
+      import { notificationStatus } from "./notification-helpers.mjs";
+
       const API_BASE = "";
 
       const monthNames = [
@@ -132,6 +134,10 @@
       const userLogoutBtn = document.getElementById("userLogoutBtn");
       const userAccountMsg = document.getElementById("userAccountMsg");
       const syncStatus = document.getElementById("syncStatus");
+      const notificationSettings = document.getElementById("notificationSettings");
+      const notificationToggle = document.getElementById("notificationToggle");
+      const notificationStatusText = document.getElementById("notificationStatus");
+      let notificationPublicKey = null;
 
       const allModals = ["loginModal", "taskModal", "eventsModal", "scheduleModal", "announcementsModal", "timePickerModal"];
 
@@ -174,6 +180,159 @@
         }
         return data;
       }
+
+      function supportsPushNotifications() {
+        return typeof window.Notification !== "undefined"
+          && "serviceWorker" in navigator
+          && "PushManager" in window;
+      }
+
+      async function refreshNotificationSettings() {
+        notificationSettings.classList.toggle("hidden", !currentUser);
+        if (!currentUser) {
+          notificationToggle.checked = false;
+          notificationToggle.disabled = true;
+          notificationPublicKey = null;
+          return;
+        }
+
+        const userId = currentUser.id;
+        notificationPublicKey = null;
+        notificationStatusText.textContent = "Memeriksa status pengingat…";
+        const supported = supportsPushNotifications();
+        const permission = supported ? Notification.permission : "unsupported";
+        if (!supported) {
+          notificationToggle.checked = false;
+          notificationToggle.disabled = true;
+          notificationStatusText.textContent = notificationStatus({
+            supported,
+            permission,
+            available: false,
+            subscribed: false,
+          });
+          return;
+        }
+
+        notificationToggle.disabled = true;
+        let localSubscription = null;
+        try {
+          const registration = await navigator.serviceWorker.getRegistration("/");
+          if (registration) localSubscription = await registration.pushManager.getSubscription();
+          const [config, status] = await Promise.all([
+            apiRequest("/api/push-config"),
+            apiRequest("/api/push-subscriptions/status"),
+          ]);
+          if (!currentUser || currentUser.id !== userId) return;
+
+          notificationPublicKey = typeof config.publicKey === "string" && config.publicKey
+            ? config.publicKey
+            : null;
+          const subscribed = Boolean(localSubscription && status.subscribed);
+          notificationToggle.checked = subscribed;
+          notificationToggle.disabled = !notificationPublicKey && !subscribed;
+          notificationStatusText.textContent = notificationStatus({
+            supported,
+            permission,
+            available: Boolean(notificationPublicKey),
+            subscribed,
+          });
+        } catch (error) {
+          if (!currentUser || currentUser.id !== userId) return;
+          notificationPublicKey = null;
+          notificationToggle.checked = Boolean(localSubscription);
+          notificationToggle.disabled = !localSubscription;
+          notificationStatusText.textContent = notificationStatus({
+            supported,
+            permission,
+            available: false,
+            subscribed: false,
+          });
+        }
+      }
+
+      function decodeVapidPublicKey(value) {
+        const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+        const binary = atob(base64);
+        return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+      }
+
+      async function enablePushNotifications() {
+        if (!currentUser || !notificationPublicKey || !supportsPushNotifications()) {
+          throw new Error("notification_unavailable");
+        }
+        if (Notification.permission === "denied") throw new Error("notification_denied");
+
+        const permission = Notification.permission === "granted"
+          ? "granted"
+          : await Notification.requestPermission();
+        if (permission !== "granted") throw new Error("notification_denied");
+
+        const registration = await navigator.serviceWorker.getRegistration("/");
+        if (!registration || !registration.pushManager) throw new Error("notification_unavailable");
+
+        let subscription = await registration.pushManager.getSubscription();
+        let createdSubscription = false;
+        try {
+          if (!subscription) {
+            subscription = await registration.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: decodeVapidPublicKey(notificationPublicKey),
+            });
+            createdSubscription = true;
+          }
+          await apiRequest("/api/push-subscriptions", {
+            method: "PUT",
+            body: JSON.stringify(subscription),
+          });
+        } catch (error) {
+          if (createdSubscription && subscription) await subscription.unsubscribe().catch(() => {});
+          throw error;
+        }
+      }
+
+      async function disablePushNotifications() {
+        if (!("serviceWorker" in navigator)) return;
+        const registration = await navigator.serviceWorker.getRegistration("/");
+        const subscription = registration && registration.pushManager
+          ? await registration.pushManager.getSubscription()
+          : null;
+        if (!subscription) return;
+
+        await apiRequest("/api/push-subscriptions", {
+          method: "DELETE",
+          body: JSON.stringify({ endpoint: subscription.endpoint }),
+        });
+        await subscription.unsubscribe();
+      }
+
+      notificationToggle.addEventListener("change", async () => {
+        notificationToggle.disabled = true;
+        try {
+          if (notificationToggle.checked) {
+            await enablePushNotifications();
+          } else {
+            await disablePushNotifications();
+          }
+          await refreshNotificationSettings();
+        } catch (error) {
+          console.warn("Pengaturan notifikasi gagal diperbarui.", error);
+          const supported = supportsPushNotifications();
+          notificationStatusText.textContent = error.message === "notification_denied"
+            ? notificationStatus({
+              supported,
+              permission: supported ? Notification.permission : "unsupported",
+              available: Boolean(notificationPublicKey),
+              subscribed: false,
+            })
+            : notificationStatus({
+              supported,
+              permission: supported ? Notification.permission : "unsupported",
+              available: false,
+              subscribed: false,
+            });
+          await refreshNotificationSettings();
+        }
+      });
 
       function formatDateKey(date) {
         const year = date.getFullYear();
@@ -1137,6 +1296,7 @@
             document.body.appendChild(logoutBtn);
             logoutBtn.addEventListener("click", async () => {
               try {
+                await disablePushNotifications();
                 await apiRequest("/api/logout", { method: "POST" });
                 await applySession(null);
                 await loadSharedData();
@@ -1156,6 +1316,7 @@
         updateAdminUI();
         userAccountForm.classList.toggle("hidden", !!user);
         userLogoutBtn.classList.toggle("hidden", !user);
+        void refreshNotificationSettings();
 
         if (user) {
           const guestData = readPersonalData("guest");
@@ -1597,6 +1758,7 @@
 
       userLogoutBtn.addEventListener("click", async () => {
         try {
+          await disablePushNotifications();
           await apiRequest("/api/logout", { method: "POST" });
           await applySession(null);
         } catch (err) {
