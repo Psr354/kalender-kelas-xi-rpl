@@ -141,25 +141,24 @@ Tanpa login, tugas, rundown, dan catatan tersimpan dalam ruang lokal tamu. Setel
 ```text
 kalender-kelas-xi-rpl/
 ├── assets/
-│   ├── css/
-│   │   └── styles.css
+│   ├── css/styles.css
+│   ├── icons/
 │   ├── js/
-│   │   └── app.js
+│   │   ├── app.js
+│   │   ├── notification-helpers.mjs
+│   │   └── service-worker.js
 │   ├── jadwal_kelas.png
 │   └── logo_patpul.png
-├── docs/
-├── scripts/
-│   ├── migrate-firebase-private.mjs
-│   └── migrate-public-firestore.mjs
 ├── server/
 │   ├── app.py
+│   ├── test_app.py
 │   ├── docker-compose.yml
 │   ├── Dockerfile
+│   ├── notification-sweep.sh
 │   ├── requirements.txt
 │   └── .env.example
-├── documentation.md
-├── firestore.rules
 ├── index.html
+├── manifest.webmanifest
 ├── nginx-kalender-psr354.conf
 └── README.md
 ```
