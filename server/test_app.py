@@ -63,6 +63,10 @@ class TestKalenderBackend(unittest.TestCase):
             self.assertEqual(helpers.status_code, 200)
             self.assertIn(helpers.mimetype, ("text/javascript", "application/javascript"))
 
+        with self.client.get("/assets/js/weekly-template.mjs") as template_module:
+            self.assertEqual(template_module.status_code, 200)
+            self.assertIn(template_module.mimetype, ("text/javascript", "application/javascript"))
+
         for icon_path in ("/assets/icons/icon-192.png", "/assets/icons/icon-512.png"):
             with self.client.get(icon_path) as icon:
                 self.assertEqual(icon.status_code, 200)
@@ -432,6 +436,40 @@ assert.equal(dueReminderCopy("Presentasi proyek"), "Mulai dalam 15 menit: Presen
         with patch("server.app.send_push", return_value="gone"):
             run_notification_sweep(later)
         self.assertEqual(self.client.get("/api/push-subscriptions/status").get_json(), {"subscribed": False})
+
+    def test_weekly_template_roundtrip_and_old_client_keeps_it(self):
+        self.login_admin()
+        template = {"days": {"1": [{"id": "a", "start": "17:00", "end": "18:00", "activity": "Olahraga"}]}, "autoFill": True}
+        res = self.client.put("/api/user-data", json={"weeklyTemplate": template, "dataVersion": 50})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.client.get("/api/user-data").get_json()["weeklyTemplate"], template)
+
+        # Klien lama tidak mengirim weeklyTemplate: template tetap utuh.
+        res = self.client.put("/api/user-data", json={"dailyPlans": {}, "dataVersion": 51})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.client.get("/api/user-data").get_json()["weeklyTemplate"], template)
+
+    def test_session_cookie_is_long_lived(self):
+        res = self.client.post("/api/login", json={"email": "admin@example.com", "password": "admin-password-123"})
+        cookie = res.headers.get("Set-Cookie", "")
+        self.assertIn("Expires=", cookie)
+        self.assertGreaterEqual(self.app.config["PERMANENT_SESSION_LIFETIME"].days, 365)
+
+    def test_migrates_user_data_without_weekly_template_column(self):
+        import sqlite3
+        import server.app as backend
+        from pathlib import Path as P
+        with tempfile.TemporaryDirectory() as tmp:
+            old_path = P(tmp) / "old.sqlite3"
+            conn = sqlite3.connect(old_path)
+            conn.execute("CREATE TABLE user_data (user_id TEXT PRIMARY KEY, personal_tasks TEXT NOT NULL, daily_plans TEXT NOT NULL, daily_notes TEXT NOT NULL, data_version INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
+            conn.execute("INSERT INTO user_data VALUES ('u','{}','{}','{}',1,1)")
+            conn.commit(); conn.close()
+            with patch.object(backend, "DATABASE_PATH", old_path):
+                backend.init_db()
+                with backend.db() as c:
+                    row = c.execute("SELECT weekly_template FROM user_data WHERE user_id = 'u'").fetchone()
+            self.assertEqual(row["weekly_template"], "{}")
 
     def test_logout(self):
         self.login_admin()

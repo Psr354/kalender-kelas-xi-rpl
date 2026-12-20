@@ -1,4 +1,13 @@
 import { notificationStatus } from "./notification-helpers.mjs";
+import {
+  DAY_LABELS,
+  applyTemplate,
+  hasTemplateItems,
+  newItemId,
+  normalizeItem,
+  normalizeTemplate,
+  parseTemplateJson,
+} from "./weekly-template.mjs";
 
 const API_BASE = "";
 
@@ -109,6 +118,7 @@ const state = {
   personalTasks: readStoredMap("personalTasks"),
   dailyPlans: readStoredMap("dailyPlans"),
   dailyNotes: readStoredMap("dailyNotes"),
+  weeklyTemplate: normalizeTemplate(readStoredMap("weeklyTemplate")),
 };
 
 const monthTitle = document.getElementById("monthTitle");
@@ -141,7 +151,7 @@ const notificationToggle = document.getElementById("notificationToggle");
 const notificationStatusText = document.getElementById("notificationStatus");
 let notificationPublicKey = null;
 
-const allModals = ["loginModal", "taskModal", "eventsModal", "scheduleModal", "announcementsModal", "timePickerModal"];
+const allModals = ["loginModal", "templateModal", "taskModal", "eventsModal", "scheduleModal", "announcementsModal", "timePickerModal"];
 
 function updateTimeFieldDisplay(fieldId, value) {
   const input = document.getElementById(fieldId);
@@ -359,6 +369,7 @@ function refreshForDateChange() {
   renderDailyNotes();
   renderTodaySchedule();
   renderEvents();
+  autoFillWeeklyTemplate();
 }
 
 function storageKey(key, owner = activeStorageOwner) {
@@ -406,6 +417,7 @@ function persistPersonalData() {
   writeStoredMap("personalTasks", state.personalTasks);
   writeStoredMap("dailyPlans", state.dailyPlans);
   writeStoredMap("dailyNotes", state.dailyNotes);
+  writeStoredMap("weeklyTemplate", state.weeklyTemplate);
   try {
     localStorage.setItem(storageKey("dataVersion"), String(personalDataVersion));
   } catch (err) {
@@ -418,6 +430,7 @@ function loadPersonalData(owner) {
   state.personalTasks = readStoredMap("personalTasks", owner);
   state.dailyPlans = readStoredMap("dailyPlans", owner);
   state.dailyNotes = readStoredMap("dailyNotes", owner);
+  state.weeklyTemplate = normalizeTemplate(readStoredMap("weeklyTemplate", owner));
   personalDataVersion = readDataVersion(owner);
 }
 
@@ -479,6 +492,12 @@ function saveDailyPlans() {
   saveUserData();
 }
 
+function saveWeeklyTemplate() {
+  markPersonalDataChanged();
+  persistPersonalData();
+  saveUserData();
+}
+
 function saveDailyNotes() {
   markPersonalDataChanged();
   persistPersonalData();
@@ -494,6 +513,7 @@ async function saveUserData() {
         personalTasks: state.personalTasks,
         dailyPlans: state.dailyPlans,
         dailyNotes: state.dailyNotes,
+        weeklyTemplate: state.weeklyTemplate,
         dataVersion: personalDataVersion,
       }),
     });
@@ -510,6 +530,7 @@ function mergePersonalData(remote = {}) {
     state.personalTasks = remote.personalTasks || {};
     state.dailyPlans = remote.dailyPlans || {};
     state.dailyNotes = remote.dailyNotes || {};
+    if (remote.weeklyTemplate) state.weeklyTemplate = normalizeTemplate(remote.weeklyTemplate);
     personalDataVersion = remoteVersion;
     persistPersonalData();
     return "remote";
@@ -1345,12 +1366,19 @@ async function applySession(user) {
       const remoteData = await apiRequest("/api/user-data");
       const adoptedGuestData = adoptGuestDataWhenAccountIsEmpty(guestData, remoteData);
       const winner = adoptedGuestData ? "local" : mergePersonalData(remoteData);
+      // Template mingguan yang dibuat saat belum login ikut pindah ke akun yang template-nya masih kosong.
+      const guestTemplate = normalizeTemplate(readStoredMap("weeklyTemplate", "guest"));
+      const adoptedTemplate = !hasTemplateItems(state.weeklyTemplate) && hasTemplateItems(guestTemplate);
+      if (adoptedTemplate) {
+        state.weeklyTemplate = guestTemplate;
+        persistPersonalData();
+      }
       isLoadingUserData = false;
       personalDataChangedDuringSync = false;
       renderCalendar();
       renderDailyPlanner();
       renderDailyNotes();
-      if (!remoteData.dataVersion || winner === "local") await saveUserData();
+      if (!remoteData.dataVersion || winner === "local" || adoptedTemplate) await saveUserData();
       syncStatus.textContent = adoptedGuestData
         ? "Data laptop sudah dipindahkan ke akun dan tersinkron."
         : "Data akun sudah tersinkron.";
@@ -1371,6 +1399,7 @@ async function applySession(user) {
     renderDailyPlanner();
     renderDailyNotes();
   }
+  autoFillWeeklyTemplate();
 }
 
 async function loadSharedData() {
@@ -1870,6 +1899,224 @@ document.getElementById("announcementForm").addEventListener("submit", async (e)
   await loadSharedData();
 
   e.target.reset();
+});
+
+
+// ---------------------------------------------------------------------------
+// Template rundown mingguan
+// ---------------------------------------------------------------------------
+const templateDayTabs = document.getElementById("templateDayTabs");
+const templateItemList = document.getElementById("templateItemList");
+const templateForm = document.getElementById("templateForm");
+const templateStatus = document.getElementById("templateStatus");
+let templateDay = String(new Date().getDay());
+let editingTemplateItemId = null;
+
+function templateToday() {
+  const d = new Date();
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function isNationalHoliday(dateKey) {
+  return Boolean(nationalHolidays[dateKey]);
+}
+
+function setTemplateStatus(message) {
+  templateStatus.textContent = message;
+}
+
+function applyWeeklyTemplate({ replace = false } = {}) {
+  const result = applyTemplate(state.dailyPlans, state.weeklyTemplate, {
+    today: templateToday(),
+    weeks: 4,
+    replace,
+    isHoliday: isNationalHoliday,
+  });
+  if (result.added || replace) {
+    state.dailyPlans = result.plans;
+    saveDailyPlans();
+    renderCalendar();
+    renderDailyPlanner();
+  }
+  return result;
+}
+
+function autoFillWeeklyTemplate() {
+  if (!state.weeklyTemplate.autoFill || !hasTemplateItems(state.weeklyTemplate)) return;
+  if (isLoadingUserData) return;
+  applyWeeklyTemplate();
+}
+
+function resetTemplateForm() {
+  editingTemplateItemId = null;
+  templateForm.reset();
+  document.getElementById("templateStart").value = "08:00";
+  document.getElementById("templateEnd").value = "09:00";
+  document.getElementById("templateRemind").checked = true;
+  document.getElementById("templateSubmitText").textContent = "Tambah ke hari ini";
+  document.getElementById("templateCancelEditBtn").classList.add("hidden");
+}
+
+function renderTemplateEditor() {
+  templateDayTabs.replaceChildren();
+  DAY_LABELS.forEach(([day, label]) => {
+    const button = document.createElement("button");
+    const count = (state.weeklyTemplate.days[day] || []).length;
+    button.type = "button";
+    button.textContent = count ? `${label} (${count})` : label;
+    button.className = `rounded-lg px-3 py-2 text-xs font-semibold ${day === templateDay ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200"}`;
+    button.addEventListener("click", () => {
+      templateDay = day;
+      resetTemplateForm();
+      renderTemplateEditor();
+    });
+    templateDayTabs.appendChild(button);
+  });
+
+  document.getElementById("templateSubmitText").textContent = editingTemplateItemId ? "Simpan perubahan" : `Tambah ke ${DAY_LABELS.find(([d]) => d === templateDay)[1]}`;
+  document.getElementById("templateAutoFill").checked = state.weeklyTemplate.autoFill;
+
+  templateItemList.replaceChildren();
+  const items = state.weeklyTemplate.days[templateDay] || [];
+  if (!items.length) {
+    const empty = document.createElement("li");
+    empty.className = "rounded-lg bg-slate-50 p-3 text-slate-500";
+    empty.textContent = "Belum ada aktivitas di hari ini. Tambahkan lewat form di bawah, atau impor template.";
+    templateItemList.appendChild(empty);
+    return;
+  }
+  items.forEach((item) => {
+    const row = document.createElement("li");
+    row.className = "flex items-start justify-between gap-2 rounded-lg border border-slate-200 bg-white p-3";
+    const text = document.createElement("div");
+    text.className = "min-w-0";
+    const title = document.createElement("p");
+    title.className = "break-words font-semibold text-slate-800";
+    title.textContent = `${item.start}–${item.end}  ${item.activity}${item.remind === false ? "" : "  🔔"}${item.work ? "  (kerja)" : ""}`;
+    const detail = document.createElement("p");
+    detail.className = "break-words text-xs text-slate-500";
+    detail.textContent = item.detail || "";
+    text.append(title, detail);
+    const actions = document.createElement("div");
+    actions.className = "flex shrink-0 gap-1";
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "rounded bg-slate-100 px-2 py-1 text-xs font-semibold hover:bg-slate-200";
+    edit.textContent = "Edit";
+    edit.addEventListener("click", () => {
+      editingTemplateItemId = item.id;
+      document.getElementById("templateStart").value = item.start;
+      document.getElementById("templateEnd").value = item.end;
+      document.getElementById("templateActivity").value = item.activity;
+      document.getElementById("templateDetail").value = item.detail || "";
+      document.getElementById("templateRemind").checked = item.remind !== false;
+      document.getElementById("templateWork").checked = item.work === true;
+      document.getElementById("templateSubmitText").textContent = "Simpan perubahan";
+      document.getElementById("templateCancelEditBtn").classList.remove("hidden");
+      document.getElementById("templateActivity").focus();
+    });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "rounded bg-red-50 px-2 py-1 text-xs font-semibold text-red-700 hover:bg-red-100";
+    remove.textContent = "Hapus";
+    remove.addEventListener("click", () => {
+      state.weeklyTemplate.days[templateDay] = items.filter((entry) => entry.id !== item.id);
+      saveWeeklyTemplate();
+      resetTemplateForm();
+      renderTemplateEditor();
+      setTemplateStatus("Item dihapus dari template. Klik \"Terapkan ulang\" agar tanggal ke depan ikut berubah.");
+    });
+    actions.append(edit, remove);
+    row.append(text, actions);
+    templateItemList.appendChild(row);
+  });
+}
+
+templateForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const item = normalizeItem({
+    id: editingTemplateItemId || newItemId(),
+    start: document.getElementById("templateStart").value,
+    end: document.getElementById("templateEnd").value,
+    activity: document.getElementById("templateActivity").value,
+    detail: document.getElementById("templateDetail").value,
+    remind: document.getElementById("templateRemind").checked ? undefined : false,
+    work: document.getElementById("templateWork").checked,
+  });
+  if (!item) {
+    setTemplateStatus("Isi nama aktivitas, dan pastikan jam selesai setelah jam mulai.");
+    return;
+  }
+  const list = (state.weeklyTemplate.days[templateDay] || []).filter((entry) => entry.id !== item.id);
+  state.weeklyTemplate.days[templateDay] = [...list, item].sort((a, b) => a.start.localeCompare(b.start));
+  saveWeeklyTemplate();
+  resetTemplateForm();
+  renderTemplateEditor();
+  setTemplateStatus("Tersimpan di template. Tanggal yang sudah terisi tidak berubah sampai kamu klik \"Terapkan ulang\".");
+});
+
+document.getElementById("templateCancelEditBtn").addEventListener("click", () => {
+  resetTemplateForm();
+  renderTemplateEditor();
+});
+
+document.getElementById("templateAutoFill").addEventListener("change", (e) => {
+  state.weeklyTemplate.autoFill = e.target.checked;
+  saveWeeklyTemplate();
+  setTemplateStatus(e.target.checked ? "Isi otomatis aktif: 4 minggu ke depan terisi tiap aplikasi dibuka." : "Isi otomatis mati.");
+});
+
+document.getElementById("templateFillBtn").addEventListener("click", () => {
+  if (!hasTemplateItems(state.weeklyTemplate)) {
+    setTemplateStatus("Template masih kosong.");
+    return;
+  }
+  const result = applyWeeklyTemplate();
+  setTemplateStatus(result.added ? `${result.added} aktivitas ditambahkan di ${result.days} hari.` : "Tidak ada yang perlu ditambahkan: 4 minggu ke depan sudah terisi.");
+});
+
+document.getElementById("templateReplaceBtn").addEventListener("click", () => {
+  if (!hasTemplateItems(state.weeklyTemplate)) {
+    setTemplateStatus("Template masih kosong.");
+    return;
+  }
+  if (!window.confirm("Ganti semua aktivitas hasil template dari hari ini ke depan? Perubahan manual pada tanggal tertentu akan hilang. Aktivitas buatanmu sendiri tidak disentuh.")) return;
+  const result = applyWeeklyTemplate({ replace: true });
+  setTemplateStatus(`Diterapkan ulang: ${result.added} aktivitas di ${result.days} hari.`);
+});
+
+document.getElementById("templateExportBtn").addEventListener("click", async () => {
+  const text = JSON.stringify(state.weeklyTemplate, null, 2);
+  try {
+    await navigator.clipboard.writeText(text);
+    setTemplateStatus("Template tersalin ke clipboard sebagai cadangan.");
+  } catch {
+    document.getElementById("templateImportText").value = text;
+    setTemplateStatus("Salin teks di kotak impor sebagai cadangan.");
+  }
+});
+
+document.getElementById("templateImportBtn").addEventListener("click", () => {
+  const box = document.getElementById("templateImportText");
+  try {
+    const imported = parseTemplateJson(box.value);
+    if (hasTemplateItems(state.weeklyTemplate) && !window.confirm("Template yang sekarang akan diganti. Lanjutkan?")) return;
+    state.weeklyTemplate = imported;
+    saveWeeklyTemplate();
+    box.value = "";
+    resetTemplateForm();
+    renderTemplateEditor();
+    setTemplateStatus("Template berhasil diimpor. Klik \"Terapkan ulang\" untuk mengisi tanggal ke depan.");
+  } catch {
+    setTemplateStatus("Teks impor tidak valid atau template kosong.");
+  }
+});
+
+document.getElementById("openTemplateBtn").addEventListener("click", () => {
+  resetTemplateForm();
+  setTemplateStatus("");
+  renderTemplateEditor();
+  openModal("templateModal");
 });
 
 renderCalendar();

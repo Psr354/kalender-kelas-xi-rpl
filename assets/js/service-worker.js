@@ -1,10 +1,11 @@
-const CACHE_NAME = "kalender-shell-v1";
+const CACHE_NAME = "kalender-shell-v2";
 const SHELL_ASSETS = [
   "/",
   "/manifest.webmanifest",
   "/assets/css/styles.css",
   "/assets/js/app.js",
   "/assets/js/notification-helpers.mjs",
+  "/assets/js/weekly-template.mjs",
   "/assets/icons/icon-192.png",
   "/assets/icons/icon-512.png",
 ];
@@ -32,7 +33,18 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== self.location.origin || !SHELL_PATHS.has(url.pathname)) return;
 
-  event.respondWith(caches.match(request).then((cachedResponse) => cachedResponse || fetch(request)));
+  // Jaringan dulu supaya versi baru langsung terpakai; cache hanya cadangan saat offline.
+  event.respondWith(
+    fetch(request)
+      .then((response) => {
+        if (response.ok) {
+          const copy = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+        }
+        return response;
+      })
+      .catch(() => caches.match(request))
+  );
 });
 
 self.addEventListener("push", (event) => {

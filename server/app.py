@@ -36,7 +36,7 @@ if not secret_key:
     secret_key = "dev-only-change-me"
 app.secret_key = secret_key
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # 2MB max request payload
-app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=60)
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=365)  # sekali login, bertahan setahun (diperpanjang tiap dipakai)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 if os.environ.get("FLASK_ENV") == "production" or os.environ.get("SESSION_COOKIE_SECURE", "").lower() in ("1", "true"):
@@ -167,6 +167,9 @@ def init_db():
             );
             """
         )
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(user_data)")}
+        if "weekly_template" not in columns:
+            conn.execute("ALTER TABLE user_data ADD COLUMN weekly_template TEXT NOT NULL DEFAULT '{}'")
         admin_email = os.environ.get("ADMIN_EMAIL")
         admin_password = os.environ.get("ADMIN_PASSWORD")
         if admin_email and admin_password:
@@ -460,6 +463,7 @@ def user_data_show():
         "personalTasks": json.loads(row["personal_tasks"]),
         "dailyPlans": json.loads(row["daily_plans"]),
         "dailyNotes": json.loads(row["daily_notes"]),
+        "weeklyTemplate": json.loads(row["weekly_template"] or "{}"),
         "dataVersion": row["data_version"],
         "updatedAt": row["updated_at"],
     })
@@ -485,14 +489,23 @@ def user_data_update():
         "updated_at": now_ms(),
     }
     with db() as conn:
+        if "weeklyTemplate" in payload:
+            record["weekly_template"] = json.dumps(json_map(payload.get("weeklyTemplate")))
+        else:
+            # Klien lama (belum mengenal template) tidak boleh menghapus template yang sudah tersimpan.
+            existing = conn.execute(
+                "SELECT weekly_template FROM user_data WHERE user_id = ?", (session["user_id"],)
+            ).fetchone()
+            record["weekly_template"] = existing["weekly_template"] if existing else "{}"
         conn.execute(
             """
-            INSERT INTO user_data (user_id, personal_tasks, daily_plans, daily_notes, data_version, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO user_data (user_id, personal_tasks, daily_plans, daily_notes, weekly_template, data_version, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
               personal_tasks = excluded.personal_tasks,
               daily_plans = excluded.daily_plans,
               daily_notes = excluded.daily_notes,
+              weekly_template = excluded.weekly_template,
               data_version = excluded.data_version,
               updated_at = excluded.updated_at
             """,
@@ -501,6 +514,7 @@ def user_data_update():
                 record["personal_tasks"],
                 record["daily_plans"],
                 record["daily_notes"],
+                record["weekly_template"],
                 record["data_version"],
                 record["updated_at"],
             ),
