@@ -1,3 +1,5 @@
+import base64
+import binascii
 import json
 import os
 import sqlite3
@@ -6,6 +8,7 @@ import urllib.request
 import uuid
 from functools import wraps
 from pathlib import Path
+from urllib.parse import urlsplit
 from werkzeug.security import check_password_hash, generate_password_hash
 from flask import Flask, jsonify, request, send_from_directory, session
 from flask_cors import CORS
@@ -13,6 +16,7 @@ from flask_cors import CORS
 
 DATABASE_PATH = Path(os.environ.get("PSR354_DATABASE_PATH", "data/kalender.sqlite3"))
 DAY_IDS = {"minggu", "senin", "selasa", "rabu", "kamis", "jumat", "sabtu"}
+MAX_PUSH_SUBSCRIPTION_SIZE = 16 * 1024
 
 app = Flask(__name__)
 secret_key = os.environ.get("SECRET_KEY")
@@ -110,6 +114,16 @@ def init_db():
               data_version INTEGER NOT NULL,
               updated_at INTEGER NOT NULL,
               FOREIGN KEY(user_id) REFERENCES users(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS push_subscriptions (
+              user_id TEXT NOT NULL,
+              endpoint TEXT NOT NULL,
+              p256dh TEXT NOT NULL,
+              auth TEXT NOT NULL,
+              updated_at INTEGER NOT NULL,
+              PRIMARY KEY(user_id, endpoint),
+              FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
             );
             """
         )
@@ -437,6 +451,123 @@ def user_data_update():
             ),
         )
     return jsonify({"ok": True, "updatedAt": record["updated_at"]})
+
+
+def push_payload():
+    if request.content_length is not None and request.content_length > MAX_PUSH_SUBSCRIPTION_SIZE:
+        return None, (jsonify({"error": "payload_too_large"}), 413)
+    raw_payload = request.get_data(cache=True)
+    if len(raw_payload) > MAX_PUSH_SUBSCRIPTION_SIZE:
+        return None, (jsonify({"error": "payload_too_large"}), 413)
+    try:
+        payload = json.loads(raw_payload)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, (jsonify({"error": "invalid_payload"}), 400)
+    if not isinstance(payload, dict):
+        return None, (jsonify({"error": "invalid_payload"}), 400)
+    return payload, None
+
+
+def valid_push_endpoint(endpoint):
+    if (
+        not isinstance(endpoint, str)
+        or not endpoint
+        or len(endpoint) > 2048
+        or any(char.isspace() for char in endpoint)
+    ):
+        return False
+    try:
+        parsed = urlsplit(endpoint)
+        port = parsed.port
+        return (
+            parsed.scheme == "https"
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.fragment
+            and (port is None or 1 <= port <= 65535)
+        )
+    except ValueError:
+        return False
+
+
+def valid_push_key(value, expected_length, require_uncompressed_point=False):
+    if not isinstance(value, str) or not value or len(value) > 128:
+        return False
+    if any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=" for char in value):
+        return False
+    if "=" in value.rstrip("=") or len(value) - len(value.rstrip("=")) > 2:
+        return False
+    try:
+        decoded = base64.b64decode(
+            value.rstrip("=") + "=" * (-len(value.rstrip("=")) % 4),
+            altchars=b"-_",
+            validate=True,
+        )
+    except (binascii.Error, ValueError):
+        return False
+    return (
+        len(decoded) == expected_length
+        and (not require_uncompressed_point or decoded[0] == 4)
+    )
+
+
+@app.put("/api/push-subscriptions")
+@require_login
+def push_subscriptions_put():
+    payload, error = push_payload()
+    if error:
+        return error
+    endpoint = payload.get("endpoint")
+    keys = payload.get("keys")
+    if (
+        not valid_push_endpoint(endpoint)
+        or not isinstance(keys, dict)
+        or not valid_push_key(keys.get("p256dh"), 65, require_uncompressed_point=True)
+        or not valid_push_key(keys.get("auth"), 16)
+    ):
+        return jsonify({"error": "invalid_subscription"}), 400
+    with db() as conn:
+        conn.execute(
+            """
+            INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, endpoint) DO UPDATE SET
+              p256dh = excluded.p256dh,
+              auth = excluded.auth,
+              updated_at = excluded.updated_at
+            """,
+            (session["user_id"], endpoint, keys["p256dh"], keys["auth"], now_ms()),
+        )
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/push-subscriptions")
+@require_login
+def push_subscriptions_delete():
+    payload, error = push_payload()
+    if error:
+        return error
+    endpoint = payload.get("endpoint")
+    if not valid_push_endpoint(endpoint):
+        return jsonify({"error": "invalid_subscription"}), 400
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?",
+            (session["user_id"], endpoint),
+        )
+    return jsonify({"ok": True})
+
+
+@app.get("/api/push-subscriptions/status")
+@require_login
+def push_subscriptions_status():
+    with db() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM push_subscriptions WHERE user_id = ? LIMIT 1",
+            (session["user_id"],),
+        ).fetchone()
+    return jsonify({"subscribed": row is not None})
 
 
 if __name__ == "__main__":

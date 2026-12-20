@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from werkzeug.security import generate_password_hash
 
 
 class TestKalenderBackend(unittest.TestCase):
@@ -172,6 +173,112 @@ class TestKalenderBackend(unittest.TestCase):
         data = res.get_json()
         self.assertEqual(data["personalTasks"]["2026-11-25"], ["Tugas Basis Data"])
         self.assertEqual(data["dataVersion"], 1700000000000)
+
+    def test_push_subscription_auth_and_upsert(self):
+        subscription = {
+            "endpoint": "https://push.example.com/send/abc123",
+            "keys": {
+                "p256dh": "B" + "A" * 86,
+                "auth": "A" * 22,
+            },
+        }
+
+        for method, path, payload in (
+            (self.client.put, "/api/push-subscriptions", subscription),
+            (self.client.delete, "/api/push-subscriptions", {"endpoint": subscription["endpoint"]}),
+            (self.client.get, "/api/push-subscriptions/status", None),
+        ):
+            response = method(path, json=payload) if payload is not None else method(path)
+            self.assertEqual(response.status_code, 401)
+
+        self.login_admin()
+        response = self.client.put("/api/push-subscriptions", json=subscription)
+        self.assertEqual(response.status_code, 200)
+
+        status = self.client.get("/api/push-subscriptions/status")
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.get_json(), {"subscribed": True})
+
+        replacement = {
+            **subscription,
+            "keys": {"p256dh": "BB" + "A" * 85, "auth": "B" * 22},
+        }
+        response = self.client.put("/api/push-subscriptions", json=replacement)
+        self.assertEqual(response.status_code, 200)
+
+        from server.app import db
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?",
+                (self.client.get("/api/me").get_json()["user"]["id"],),
+            ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["p256dh"], replacement["keys"]["p256dh"])
+        self.assertEqual(rows[0]["auth"], replacement["keys"]["auth"])
+
+        response = self.client.delete(
+            "/api/push-subscriptions",
+            json={"endpoint": subscription["endpoint"]},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.client.get("/api/push-subscriptions/status").get_json(),
+            {"subscribed": False},
+        )
+
+    def test_push_subscription_validation_and_user_isolation(self):
+        self.login_admin()
+        valid = {
+            "endpoint": "https://push.example.com/send/abc123",
+            "keys": {"p256dh": "B" + "A" * 86, "auth": "A" * 22},
+        }
+        for payload in (
+            {},
+            {**valid, "endpoint": "http://push.example.com/send/abc123"},
+            {**valid, "keys": {"p256dh": "bad", "auth": "A" * 22}},
+            {**valid, "keys": {"p256dh": "B" + "A" * 86, "auth": "bad"}},
+        ):
+            response = self.client.put("/api/push-subscriptions", json=payload)
+            self.assertEqual(response.status_code, 400)
+
+        oversized = self.client.put(
+            "/api/push-subscriptions",
+            data=b"x" * (16 * 1024 + 1),
+            content_type="application/json",
+        )
+        self.assertEqual(oversized.status_code, 413)
+
+        self.assertEqual(self.client.put("/api/push-subscriptions", json=valid).status_code, 200)
+        other_client = self.app.test_client()
+        from server.app import db
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO users (id, email, password_hash, is_admin, created_at) "
+                "VALUES (?, ?, ?, 0, 0)",
+                ("other-user", "other@example.com", generate_password_hash("unused")),
+            )
+        self.assertEqual(
+            other_client.post(
+                "/api/login",
+                json={"email": "other@example.com", "password": "unused"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            other_client.get("/api/push-subscriptions/status").get_json(),
+            {"subscribed": False},
+        )
+        self.assertEqual(
+            other_client.delete(
+                "/api/push-subscriptions",
+                json={"endpoint": valid["endpoint"]},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get("/api/push-subscriptions/status").get_json(),
+            {"subscribed": True},
+        )
 
     def test_logout(self):
         self.login_admin()
