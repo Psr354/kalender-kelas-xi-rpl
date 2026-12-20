@@ -138,6 +138,18 @@ def frontend_index():
     return send_from_directory(FRONTEND_DIR, "index.html")
 
 
+@app.get("/manifest.webmanifest")
+def frontend_manifest():
+    return send_from_directory(FRONTEND_DIR, "manifest.webmanifest")
+
+
+@app.get("/assets/js/service-worker.js")
+def frontend_service_worker():
+    response = send_from_directory(FRONTEND_DIR / "assets" / "js", "service-worker.js")
+    response.headers["Service-Worker-Allowed"] = "/"
+    return response
+
+
 @app.get("/assets/<path:filename>")
 def frontend_assets(filename):
     return send_from_directory(FRONTEND_DIR / "assets", filename)

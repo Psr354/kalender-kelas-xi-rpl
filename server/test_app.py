@@ -1,0 +1,191 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+
+class TestKalenderBackend(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.db_path = Path(cls.temp_dir.name) / "test_kalender.sqlite3"
+        os.environ["PSR354_DATABASE_PATH"] = str(cls.db_path)
+        os.environ["SECRET_KEY"] = "test-secret-key-12345"
+        os.environ["ADMIN_EMAIL"] = "admin@example.com"
+        os.environ["ADMIN_PASSWORD"] = "admin-password-123"
+        os.environ["ALLOWED_ORIGINS"] = "https://kalender.sekeluarga.web.id,http://localhost:5050"
+
+        from server.app import app, init_db
+        cls.app = app
+        init_db()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp_dir.cleanup()
+
+    def setUp(self):
+        self.client = self.app.test_client()
+
+    def login_admin(self):
+        res = self.client.post("/api/login", json={"email": "admin@example.com", "password": "admin-password-123"})
+        self.assertEqual(res.status_code, 200)
+
+    def test_health_check(self):
+        res = self.client.get("/api/health")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json(), {"ok": True})
+
+    def test_pwa_static_resources(self):
+        with self.client.get("/") as frontend:
+            self.assertEqual(frontend.status_code, 200)
+            self.assertIn(b'href="/manifest.webmanifest"', frontend.data)
+            self.assertIn(b'navigator.serviceWorker.register("/assets/js/service-worker.js"', frontend.data)
+
+        with self.client.get("/manifest.webmanifest") as manifest:
+            self.assertEqual(manifest.status_code, 200)
+            self.assertIn(manifest.mimetype, ("application/manifest+json", "application/json"))
+            self.assertEqual(manifest.get_json()["short_name"], "Kalender Kelas")
+
+        with self.client.get("/assets/js/service-worker.js") as service_worker:
+            self.assertEqual(service_worker.status_code, 200)
+            self.assertIn(service_worker.mimetype, ("text/javascript", "application/javascript"))
+            self.assertEqual(service_worker.headers.get("Service-Worker-Allowed"), "/")
+            script = service_worker.get_data(as_text=True)
+            self.assertIn('addEventListener("push"', script)
+            self.assertIn('addEventListener("notificationclick"', script)
+
+        for icon_path in ("/assets/icons/icon-192.png", "/assets/icons/icon-512.png"):
+            with self.client.get(icon_path) as icon:
+                self.assertEqual(icon.status_code, 200)
+                self.assertEqual(icon.mimetype, "image/png")
+
+    def test_cors_restriction(self):
+        # Origin yang tidak diizinkan tidak boleh menerima header Access-Control-Allow-Origin
+        res = self.client.get("/api/health", headers={"Origin": "https://attacker.com"})
+        self.assertIsNone(res.headers.get("Access-Control-Allow-Origin"))
+        res = self.client.get("/api/health", headers={"Origin": "http://kalender.sekeluarga.web.id"})
+        self.assertIsNone(res.headers.get("Access-Control-Allow-Origin"))
+
+        # Origin yang diizinkan harus diterima dengan kredensial
+        res = self.client.get("/api/health", headers={"Origin": "https://kalender.sekeluarga.web.id"})
+        self.assertEqual(res.headers.get("Access-Control-Allow-Origin"), "https://kalender.sekeluarga.web.id")
+        self.assertEqual(res.headers.get("Access-Control-Allow-Credentials"), "true")
+
+    def test_sqlite_foreign_keys_enabled(self):
+        from server.app import db
+        with db() as conn:
+            fk = conn.execute("PRAGMA foreign_keys;").fetchone()[0]
+            self.assertEqual(fk, 1)
+
+    def test_auth_and_session(self):
+        # Status login awal (belum login)
+        res = self.client.get("/api/me")
+        self.assertEqual(res.status_code, 200)
+        self.assertIsNone(res.get_json()["user"])
+
+        # Login gagal dengan kredensial salah
+        res = self.client.post("/api/login", json={"email": "admin@example.com", "password": "wrong"})
+        self.assertEqual(res.status_code, 401)
+
+        # Login berhasil dengan akun admin
+        res = self.client.post("/api/login", json={"email": "admin@example.com", "password": "admin-password-123"})
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertEqual(data["email"], "admin@example.com")
+        self.assertTrue(data["isAdmin"])
+
+        # Status login setelah login
+        res = self.client.get("/api/me")
+        self.assertEqual(res.status_code, 200)
+        user = res.get_json()["user"]
+        self.assertIsNotNone(user)
+        self.assertEqual(user["email"], "admin@example.com")
+        self.assertTrue(user["isAdmin"])
+
+    def test_admin_events_crud(self):
+        # Tanpa login admin harus ditolak
+        res = self.client.post("/api/events", json={"date": "2026-12-01", "title": "Ujian"})
+        self.assertEqual(res.status_code, 403)
+
+        self.login_admin()
+        # Create event
+        res = self.client.post("/api/events", json={"date": "2026-12-01", "title": "Ujian Akhir Semester"})
+        self.assertEqual(res.status_code, 201)
+        event_id = res.get_json()["id"]
+
+        # Read events (publik)
+        public_client = self.app.test_client()
+        res = public_client.get("/api/events")
+        self.assertEqual(res.status_code, 200)
+        events = res.get_json()
+        self.assertTrue(any(e["id"] == event_id for e in events))
+
+        # Delete event
+        res = self.client.delete(f"/api/events/{event_id}")
+        self.assertEqual(res.status_code, 200)
+
+        # Verify deletion
+        res = public_client.get("/api/events")
+        events = res.get_json()
+        self.assertFalse(any(e["id"] == event_id for e in events))
+
+    def test_admin_announcements_crud(self):
+        # Tanpa login admin harus ditolak
+        res = self.client.post("/api/announcements", json={"text": "Upacara"})
+        self.assertEqual(res.status_code, 403)
+
+        self.login_admin()
+        # Create announcement
+        res = self.client.post("/api/announcements", json={"text": "Upacara bendera hari Senin pukul 06.45 WIB."})
+        self.assertEqual(res.status_code, 201)
+        item_id = res.get_json()["id"]
+
+        # Read announcements
+        res = self.client.get("/api/announcements")
+        self.assertEqual(res.status_code, 200)
+        items = res.get_json()
+        self.assertTrue(any(i["id"] == item_id for i in items))
+
+        # Delete announcement
+        res = self.client.delete(f"/api/announcements/{item_id}")
+        self.assertEqual(res.status_code, 200)
+
+    def test_user_data_sync(self):
+        # Tanpa login harus 401
+        payload = {
+            "personalTasks": {"2026-11-25": ["Tugas Basis Data"]},
+            "dailyPlans": {"2026-11-25": [{"id": "1", "start": "07:00", "end": "08:00", "activity": "Belajar", "completed": True}]},
+            "dailyNotes": {"2026-11-25": [{"id": "1", "type": "Ide", "text": "Membuat aplikasi kalender"}]},
+            "dataVersion": 1700000000000,
+        }
+        res = self.client.put("/api/user-data", json=payload)
+        self.assertEqual(res.status_code, 401)
+
+        self.login_admin()
+        # Simpan data pengguna
+        res = self.client.put("/api/user-data", json=payload)
+        self.assertEqual(res.status_code, 200)
+
+        # Ambil data pengguna
+        res = self.client.get("/api/user-data")
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertEqual(data["personalTasks"]["2026-11-25"], ["Tugas Basis Data"])
+        self.assertEqual(data["dataVersion"], 1700000000000)
+
+    def test_logout(self):
+        self.login_admin()
+        res = self.client.post("/api/logout")
+        self.assertEqual(res.status_code, 200)
+
+        # Verifikasi status setelah logout
+        res = self.client.get("/api/me")
+        self.assertIsNone(res.get_json()["user"])
+
+        # Akses endpoint yang memerlukan login harus ditolak
+        res = self.client.get("/api/user-data")
+        self.assertEqual(res.status_code, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()
