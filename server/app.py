@@ -23,7 +23,8 @@ DAY_IDS = {"minggu", "senin", "selasa", "rabu", "kamis", "jumat", "sabtu"}
 MAX_PUSH_SUBSCRIPTION_SIZE = 16 * 1024
 LOCAL_TZ = timezone(timedelta(hours=7))  # WIB; rundown disimpan sebagai waktu dinding lokal kelas
 REMINDER_LEAD_MINUTES = 15
-SUMMARY_HOUR = 20  # ringkasan rundown esok hari dikirim mulai pukul 20:00 WIB
+NEXT_FROM_HOUR = 5  # notifikasi "berikutnya" baru muncul mulai pukul 05:00 WIB
+SUMMARY_HOUR = 20 # ringkasan rundown esok hari dikirim mulai pukul 20:00 WIB
 
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
@@ -683,7 +684,45 @@ def due_notifications(plans, now_local):
             due.append((today, item_id, "reminder", {
                 "title": "Rundown",
                 "body": f"Mulai dalam 15 menit: {activity}",
-                "url": "/",
+                "url": "/#rundown",
+                "tag": f"reminder-{item_id}",
+            }))
+
+    # Notifikasi status "berikutnya": satu notifikasi senyap yang selalu menggantikan yang lama (tag sama).
+    if now_minutes >= NEXT_FROM_HOUR * 60:
+        today_items = plans.get(today) if isinstance(plans.get(today), list) else []
+        candidates = []
+        for item in today_items:
+            start = plan_start_minutes(item)
+            item_id = str(item.get("id", "")) if isinstance(item, dict) else ""
+            if start is None or not item_id or item.get("completed"):
+                continue
+            end = plan_start_minutes({"start": item.get("end")}) or start
+            if end <= now_minutes and start < now_minutes:
+                continue  # sudah berakhir
+            candidates.append((start, end, item_id, item))
+        if candidates:
+            start, end, item_id, item = min(candidates, key=lambda c: c[0])
+            activity = str(item.get("activity", "")).strip()[:120]
+            if start > now_minutes:
+                phase, body = "up", f"{activity} • mulai {start // 60:02d}:{start % 60:02d}"
+            else:
+                phase, body = "now", f"{activity} • berlangsung sampai {end // 60:02d}:{end % 60:02d}"
+            due.append((today, f"{item_id}:{phase}", "next", {
+                "title": "Berikutnya",
+                "body": body,
+                "url": "/#rundown",
+                "tag": "next-activity",
+                "silent": True,
+                "requireInteraction": True,
+            }))
+        elif today_items:
+            due.append((today, "all-done", "next", {
+                "title": "Rundown hari ini",
+                "body": "Semua aktivitas selesai atau sudah lewat.",
+                "url": "/#rundown",
+                "tag": "next-activity",
+                "silent": True,
             }))
 
     if now_minutes >= SUMMARY_HOUR * 60:
@@ -695,7 +734,8 @@ def due_notifications(plans, now_local):
             due.append((tomorrow, "summary", "summary", {
                 "title": "Rundown besok",
                 "body": f"{len(pending)} aktivitas, mulai pukul {first // 60:02d}:{first % 60:02d}.",
-                "url": "/",
+                "url": "/#rundown",
+                "tag": "summary",
             }))
     return due
 

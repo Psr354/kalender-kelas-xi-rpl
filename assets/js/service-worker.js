@@ -54,6 +54,10 @@ self.addEventListener("push", (event) => {
       icon: "/assets/icons/icon-192.png",
       badge: "/assets/icons/icon-192.png",
       data: { url },
+      // Tag yang sama menggantikan notifikasi lama (dipakai notifikasi "berikutnya").
+      ...(typeof payload.tag === "string" && payload.tag ? { tag: payload.tag } : {}),
+      silent: payload.silent === true,
+      requireInteraction: payload.requireInteraction === true,
     })
   );
 });

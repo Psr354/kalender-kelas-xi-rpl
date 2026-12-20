@@ -353,6 +353,31 @@ assert.equal(dueReminderCopy("Presentasi proyek"), "Mulai dalam 15 menit: Presen
         self.assertEqual(len(summary), 1)
         self.assertEqual(summary[0][3]["body"], "2 aktivitas, mulai pukul 06:45.")
 
+    def test_next_activity_status_notification(self):
+        from datetime import datetime
+        from server.app import LOCAL_TZ, due_notifications
+
+        plans = {"2026-12-21": [
+            {"id": "a", "start": "09:00", "end": "10:00", "activity": "Belajar", "completed": False},
+            {"id": "b", "start": "11:00", "end": "12:00", "activity": "Olahraga", "completed": False},
+        ]}
+
+        def nxt(hour, minute, data=plans):
+            now = datetime(2026, 12, 21, hour, minute, tzinfo=LOCAL_TZ)
+            return [d for d in due_notifications(data, now) if d[2] == "next"]
+
+        self.assertEqual(nxt(4, 0), [])  # terlalu pagi
+        before = nxt(8, 0)[0]
+        self.assertEqual((before[1], before[3]["body"]), ("a:up", "Belajar • mulai 09:00"))
+        self.assertEqual(before[3]["tag"], "next-activity")
+        self.assertTrue(before[3]["silent"])
+        during = nxt(9, 30)[0]
+        self.assertEqual((during[1], during[3]["body"]), ("a:now", "Belajar • berlangsung sampai 10:00"))
+        self.assertEqual(nxt(10, 30)[0][1], "b:up")  # a sudah berakhir
+        done = {"2026-12-21": [dict(plans["2026-12-21"][0], completed=True)]}
+        self.assertEqual(nxt(8, 0, done)[0][1], "all-done")
+        self.assertEqual(nxt(8, 0, {}), [])
+
     def test_notification_sweep_sends_once_and_requires_secret(self):
         from datetime import datetime
         from server.app import LOCAL_TZ, run_notification_sweep
@@ -387,9 +412,10 @@ assert.equal(dueReminderCopy("Presentasi proyek"), "Mulai dalam 15 menit: Presen
         with patch("server.app.send_push", return_value="sent") as sender:
             first = run_notification_sweep(now_utc)
             second = run_notification_sweep(now_utc)
-        self.assertEqual(first["sent"], 1)
-        self.assertEqual(sender.call_count, 1)
-        self.assertEqual(sender.call_args[0][1]["body"], "Mulai dalam 15 menit: Latihan")
+        self.assertEqual(first["sent"], 2)
+        self.assertEqual(sender.call_count, 2)
+        bodies = sorted(call[0][1]["body"] for call in sender.call_args_list)
+        self.assertEqual(bodies, ["Latihan • mulai 10:10", "Mulai dalam 15 menit: Latihan"])
         self.assertEqual(second["sent"], 0)
 
         # Kegagalan sementara tidak mengunci notifikasi: sweep berikutnya mencoba lagi.

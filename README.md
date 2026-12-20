@@ -112,6 +112,7 @@ Secara default aplikasi berjalan di port `5050`. Gunakan `nginx-kalender-psr354.
 ## 🔔 Pengingat Rundown
 
 - **Pengingat 15 menit sebelum aktivitas** dan **ringkasan rundown besok (mulai 20:00 WIB)** dikirim lewat Web Push. Aktifkan lewat tombol notifikasi setelah login; aktivitas yang sudah selesai atau lewat tidak dikirimi pengingat.
+- **Notifikasi "Berikutnya"** (senyap, mulai 05:00 WIB) menampilkan aktivitas rundown selanjutnya dan otomatis menggantikan dirinya sendiri saat aktivitas berganti. Android tetap mengizinkan pengguna menggesernya.
 - Isi di `server/.env`: `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, dan `NOTIFICATION_SWEEP_SECRET` (lihat `.env.example`). Buat kunci VAPID dengan `npx web-push generate-vapid-keys`.
 - `docker compose up -d --build` menjalankan juga service `notification_sweeper` yang memanggil `/api/internal/notification-sweep` tiap menit.
 
