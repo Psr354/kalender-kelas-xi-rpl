@@ -9,3 +9,7 @@ firebase-export/
 migration-output/
 documentation.md
 nginx*
+
+# Dokumen perencanaan agen (lokal saja)
+docs/superpowers/
+.superpowers/
